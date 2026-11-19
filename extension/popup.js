@@ -1,0 +1,5 @@
+const token=document.getElementById('token'),armed=document.getElementById('armed'),status=document.getElementById('status');
+void chrome.storage.local.get(['token','armed','lastStatus']).then(data=>{token.value=data.token||'';armed.checked=!!data.armed;status.textContent=data.lastStatus||'尚未连接';});
+document.getElementById('connect').onclick=async()=>{try{const[tab]=await chrome.tabs.query({active:true,currentWindow:true});if(!tab?.url||!/^https:\/\/(?:www\.)?zhipin\.com\//.test(tab.url))throw new Error('请先切换到已登录的 BOSS 页面');if(!token.value.trim())throw new Error('请填写工作台配对码');await chrome.storage.local.set({token:token.value.trim(),armed:armed.checked,tabId:tab.id,connected:true});const result=await chrome.runtime.sendMessage({type:'TICK'});status.textContent=result.message;}catch(error){status.textContent=error.message;}};
+document.getElementById('tick').onclick=async()=>{try{const result=await chrome.runtime.sendMessage({type:'TICK'});status.textContent=result.message;}catch(error){status.textContent=error.message;}};
+armed.onchange=()=>void chrome.storage.local.set({armed:armed.checked});
