@@ -4,6 +4,8 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
+from secrets import compare_digest
 from uuid import uuid4
 
 import httpx
@@ -11,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 
 from app.api.router import router
@@ -27,26 +30,18 @@ LOCAL_ORIGINS = {
 logger = logging.getLogger("fkjob")
 
 
-def create_app(config: Settings | None = None) -> FastAPI:
+def create_app(
+    config: Settings | None = None, *, web_dir: Path | None = None, desktop_token: str | None = None
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         container = await build_container(config or Settings())
         app.state.container = container
 
-        async def monitor_loop() -> None:
-            while True:
-                await asyncio.sleep(60)
-                try:
-                    settings = await container.jobs.settings()
-                    if settings["monitorReplies"] and container.jobs.bridge_state()["connected"]:
-                        await container.jobs.monitor(auto=True)
-                except Exception:
-                    logger.warning("Reply monitor deferred")
-
-        task = asyncio.create_task(monitor_loop())
         greetings_task = asyncio.create_task(container.jobs.greetings.loop())
         agent_task = asyncio.create_task(container.jobs.agent.loop())
         chat_task = asyncio.create_task(container.jobs.chat.loop())
+        liepin_task = asyncio.create_task(container.liepin_browser.loop())
 
         async def maintenance_loop() -> None:
             while True:
@@ -60,13 +55,11 @@ def create_app(config: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            task.cancel()
             greetings_task.cancel()
             agent_task.cancel()
             chat_task.cancel()
+            liepin_task.cancel()
             maintenance_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
             with contextlib.suppress(asyncio.CancelledError):
                 await greetings_task
             with contextlib.suppress(asyncio.CancelledError):
@@ -75,10 +68,20 @@ def create_app(config: Settings | None = None) -> FastAPI:
                 await agent_task
             with contextlib.suppress(asyncio.CancelledError):
                 await chat_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await liepin_task
+            await container.liepin_browser.disconnect()
             await container.boss_browser.disconnect()
             await container.db.close()
 
-    app = FastAPI(title="FKJOB · Python API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="FKJOB · Python API",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None if desktop_token else "/docs",
+        redoc_url=None if desktop_token else "/redoc",
+        openapi_url=None if desktop_token else "/openapi.json",
+    )
     app.include_router(router)
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]
@@ -100,15 +103,27 @@ def create_app(config: Settings | None = None) -> FastAPI:
         is_bridge = request.url.path in {
             "/api/bridge/access",
             "/api/bridge/heartbeat",
+            "/api/bridge/liepin/import",
             "/api/bridge/next",
         } or request.url.path.startswith("/api/bridge/commands/")
-        if origin and origin not in LOCAL_ORIGINS and not (extension and is_bridge):
+        if desktop_token:
+            if not compare_digest(
+                request.headers.get("x-fkjob-desktop", "").encode(), desktop_token.encode()
+            ):
+                return JSONResponse({"error": "请从 FKJOB 桌面应用访问"}, status_code=403)
+        elif origin and origin not in LOCAL_ORIGINS and not (extension and is_bridge):
             return JSONResponse({"error": "不允许此来源访问本地工作台"}, status_code=403)
         request_id = uuid4().hex[:12]
         start = time.monotonic()
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
+        if desktop_token:
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+            )
         logger.info(
             "%s %s %s %.0fms",
             request_id,
@@ -138,6 +153,8 @@ def create_app(config: Settings | None = None) -> FastAPI:
     async def provider_error(request: Request, exc: httpx.HTTPError) -> JSONResponse:
         return JSONResponse({"error": "模型服务请求失败：" + type(exc).__name__}, status_code=502)
 
+    if web_dir is not None:
+        app.mount("/", StaticFiles(directory=web_dir, html=True), name="desktop")
     return app
 
 

@@ -1,10 +1,13 @@
 import { Check, CircleAlert, LoaderCircle } from 'lucide-react';
+
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { time } from '@/lib/api';
-import type { Bridge, ContactBatch, Dashboard, Job } from '../../../shared/types';
-import type { Act } from './use-agent';
+
+import type { Bridge, ContactBatch, Dashboard, Job } from '@shared/types';
+
 import { platformQuotaText } from './quota';
+import type { Act } from './use-agent';
 
 export function contactBatchSummary(batch: ContactBatch) {
   const c = batch.counts;
@@ -61,9 +64,18 @@ export function ContactProgress({
 }) {
   const view = contactBatchSummary(batch);
   const c = batch.counts;
+  const liepin =
+    batch.platform === 'liepin' ||
+    (!batch.platform &&
+      batch.items.some(item =>
+        jobs.some(job => job.id === item.jobId && job.platform === 'liepin'),
+      ));
+  const platform = liepin ? '猎聘' : 'BOSS';
   const Icon = view.running ? LoaderCircle : view.allSent ? Check : CircleAlert;
   const waiting =
-    view.running && (!bridge.connected || bridge.ready === false || !bridge.armed);
+    !liepin &&
+    view.running &&
+    (!bridge.connected || bridge.ready === false || !bridge.armed);
   const renderItem = (item: ContactBatch['items'][number], index: number) => {
     const job = jobs.find(j => j.id === item.jobId);
     const canRetry = job?.match.eligible && ['new', 'shortlisted'].includes(job.status);
@@ -78,8 +90,8 @@ export function ContactProgress({
         >
           {item.company} · {item.title} · {itemLabels[item.status]}
         </Button>
-        {item.message && <span>{item.message}</span>}
-        {item.status === 'uncertain' && item.commandId && act && (
+        {item.message ? <span>{item.message}</span> : null}
+        {item.status === 'uncertain' && item.commandId && act ? (
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
@@ -93,7 +105,7 @@ export function ContactProgress({
                 )
               }
             >
-              已在 BOSS 发出
+              已在{platform}发出
             </Button>
             <Button
               size="sm"
@@ -110,18 +122,23 @@ export function ContactProgress({
               我已核对，确认未发出
             </Button>
           </div>
-        )}
-        {item.status === 'failed' && canRetry && act && (
+        ) : null}
+        {item.status === 'failed' && canRetry && act ? (
           <Button
             size="sm"
             variant="outline"
-            disabled={pending || contactLimited || !bridge.connected || !bridge.armed}
-            onClick={() => void act('/contact', { jobIds: [item.jobId] })}
+            disabled={
+              pending ||
+              (!liepin && (contactLimited || !bridge.connected || !bridge.armed))
+            }
+            onClick={() =>
+              void act('/contact', { jobIds: [item.jobId], taskId: batch.taskId })
+            }
           >
             重新打招呼
           </Button>
-        )}
-        {!job && <span>此岗位已不在当前候选列表中，不会重新发送。</span>}
+        ) : null}
+        {!job ? <span>此岗位已不在当前候选列表中，不会重新发送。</span> : null}
       </div>
     );
   };
@@ -135,37 +152,38 @@ export function ContactProgress({
             {time(batch.createdAt)} · 已处理 {view.done}/{c.total}
           </span>
           <span>{view.description}</span>
-          {batch.mode === 'live' && quota && (
+          {batch.mode === 'live' && !liepin && quota ? (
             <span>
               本工具已确认当前账号今日沟通 {quota.confirmed ?? 0}/{quota.limit} 位；
               距离确认目标还差 {Math.max(0, quota.limit - (quota.confirmed ?? 0))} 位。
               找到岗位不计为沟通成功，待核实不计入成功数。
               {platformQuotaText(quota)}
             </span>
-          )}
-          {batch.items.some(item => item.status === 'failed') && (
+          ) : null}
+          {batch.items.some(item => item.status === 'failed') ? (
             <details open>
               <summary>处理未发送记录</summary>
               <div className="flex flex-col gap-3 pt-2">
                 {batch.items.filter(item => item.status === 'failed').map(renderItem)}
               </div>
             </details>
-          )}
-          {view.running && (
+          ) : null}
+          {view.running ? (
             <span>
               排队中 {c.pending} · 正在发送 {c.active}
             </span>
-          )}
-          {waiting && (
+          ) : null}
+          {waiting ? (
             <span>等待 BOSS 连接、操作页面或发送权限恢复，当前排队不代表已发送。</span>
-          )}
-          {!!c.uncertain && (
+          ) : null}
+          {c.uncertain ? (
             <div className="flex flex-col items-start gap-2">
               <span>
-                先自动核实发送结果；仍待核实的记录可逐条处理。BOSS
-                默认招呼也可能已发出， 请核对实际聊天记录后再确认未发出。
+                {liepin
+                  ? '请核对猎聘中的实际聊天记录，再逐条确认已发出或未发出；核实前不会重复发送。'
+                  : '先自动核实发送结果；仍待核实的记录可逐条处理。BOSS 默认招呼也可能已发出，请核对实际聊天记录后再确认未发出。'}
               </span>
-              {onRecheck && (
+              {!liepin && onRecheck ? (
                 <Button
                   size="sm"
                   variant="outline"
@@ -174,14 +192,16 @@ export function ContactProgress({
                 >
                   {pending ? '正在核实…' : '自动核实发送结果'}
                 </Button>
-              )}
-              <a
-                href="https://www.zhipin.com/web/geek/chat"
-                target="_blank"
-                rel="noreferrer"
-              >
-                打开 BOSS 聊天记录
-              </a>
+              ) : null}
+              {!liepin ? (
+                <a
+                  href="https://www.zhipin.com/web/geek/chat"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  打开 BOSS 聊天记录
+                </a>
+              ) : null}
               <details open>
                 <summary>处理待核实记录（{c.uncertain}）</summary>
                 <div className="flex flex-col gap-3 pt-2">
@@ -191,11 +211,11 @@ export function ContactProgress({
                 </div>
               </details>
             </div>
-          )}
-          {batch.source === 'history' && (
+          ) : null}
+          {batch.source === 'history' ? (
             <span>这是此任务此前的发送记录汇总；新发起的发送会按批次单独记录。</span>
-          )}
-          {batch.mode === 'demo' && <span>演示操作，未向 BOSS 发送。</span>}
+          ) : null}
+          {batch.mode === 'demo' ? <span>演示操作，未向 BOSS 发送。</span> : null}
           <details>
             <summary>查看发送明细（{c.total}）</summary>
             <div className="flex flex-col gap-2 pt-2">

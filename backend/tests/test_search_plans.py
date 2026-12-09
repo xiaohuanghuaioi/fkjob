@@ -8,6 +8,7 @@ import pytest_asyncio
 
 from app.composition import build_container
 from app.core.config import Settings
+from app.domain.matching import job_id
 from app.domain.schemas import JobInput, SearchPlan, SettingsInput, TaskInput
 from app.infra.db import items, now, put, require
 
@@ -24,6 +25,7 @@ def plan_output(count=50, **changes):
         "city": "上海",
         "total": count * 3,
         "strategy": "round_robin",
+        "rotationRequested": True,
         "batchSize": 10,
         "excludeSeen": True,
         "groups": [
@@ -68,12 +70,12 @@ async def container(tmp_path, monkeypatch):
     value.jobs.bridge.update(lastSeen=now(), ready=True, armed=False)
     original_next = value.jobs.next_command
 
-    async def next_with_agent():
+    async def next_with_agent(**options):
         async with value.db.read() as session:
             tasks = await items(session, "task")
         for task in tasks:
             await value.jobs.agent.step(task["id"])
-        return await original_next()
+        return await original_next(**options)
 
     monkeypatch.setattr(value.jobs, "next_command", next_with_agent)
     yield value
@@ -82,7 +84,7 @@ async def container(tmp_path, monkeypatch):
 
 async def model_plan(container, monkeypatch, output=None):
     service = container.jobs
-    await service.save_settings(SettingsInput(apiKey="test-key"))
+    await service.save_settings(SettingsInput(apiKey="test-key", searchBatchReview=False))
     call = AsyncMock(return_value=output or plan_output())
     monkeypatch.setattr(service.provider, "call", call)
 
@@ -169,14 +171,136 @@ async def test_model_receives_full_request_and_150_jobs_obey_independent_quotas(
     assert current["counts"]["collected"] == current["counts"]["detailed"] == 150
     assert [g["found"] for g in current["searchProgress"]["groups"]] == [50, 50, 50]
     assert [g for g, _ in searches] == ["frontend", "fullstack", "ai"] * 5
-    # A productive page continues across group rotations instead of opening a
-    # synonymous search and loading the same recommendations from the start.
+    # Explicit rotation changes directions, but returns to the same keyword within each direction.
     assert {query for group, query in searches if group == "ai"} == {"AI应用"}
     jobs = (await service.dashboard("live"))["jobs"]
     assert len(jobs) == len({job["externalId"] for job in jobs}) == 150
     assert sum(j["searchGroups"][task["id"]] == "ai" for j in jobs) == 50
     # Fifteen batch decisions, no per-job model call and no redundant final call.
     assert service.provider.search_decision.await_count == 15
+
+
+async def test_default_continues_one_empty_batch_then_tries_another_direction(
+    container, monkeypatch
+):
+    jobs = container.jobs
+    output = plan_output(1, rotationRequested=False)
+    output["groups"][0]["queries"].append("React前端")
+    await model_plan(container, monkeypatch, output)
+    await jobs.create_task(TaskInput(prompt="上海前端、全栈和 AI 应用找3个，数量不限"))
+    first = await jobs.next_command()
+    cursor = {"scrollTop": 500, "tailIds": ["old"], "staleLoads": 0}
+    await result(jobs, first, [], meta={"stopReason": "load_limit", "cursor": cursor})
+    second = await jobs.next_command()
+    assert second["args"]["groupId"] == first["args"]["groupId"] == "frontend"
+    assert second["args"]["query"] == first["args"]["query"] == "前端工程师"
+    assert second["args"]["cursor"] == cursor
+    assert jobs.provider.search_decision.await_count == 1
+
+    await result(jobs, second, [], meta={"stopReason": "no_more_results"})
+    third = await jobs.next_command()
+    assert third["args"]["groupId"] == "fullstack"
+    await result(jobs, third, [], meta={"stopReason": "no_more_results"})
+    fourth = await jobs.next_command()
+    assert fourth["args"]["groupId"] == "ai"
+
+
+async def test_list_only_search_keeps_hard_card_filters_without_reading_details(
+    container, monkeypatch
+):
+    jobs = container.jobs
+    output = plan_output(2, total=2, listOnly=True, companySizeMin=500)
+    output["groups"] = output["groups"][:1]
+    await model_plan(container, monkeypatch, output)
+    task = await jobs.create_task(TaskInput(prompt="只收集岗位列表，不逐条核实 JD"))
+    batch = await jobs.next_command()
+    rows = [
+        job_row("no-size"),
+        job_row("no-pay", salaryText="", companySizeText="500-999人"),
+        job_row("no-city", city="", companySizeText="500-999人"),
+        job_row("small", companySizeText="100-499人"),
+        job_row("valid-1", companySizeText="500-999人", description="这是列表摘要。" * 20),
+        job_row("valid-2", companySizeText="1000-9999人"),
+    ]
+    await result(jobs, batch, rows, meta={"stopReason": "target_reached"})
+    data = await jobs.dashboard("live")
+    current = next(t for t in data["tasks"] if t["id"] == task["id"])
+    assert current["status"] == "completed"
+    assert current["counts"] == {"collected": 2, "detailed": 0, "matched": 0}
+    assert "列表初筛 2/2" in current["message"]
+    assert {job["externalId"] for job in data["jobs"]} == {
+        "/job_detail/valid-1.html",
+        "/job_detail/valid-2.html",
+    }
+    assert all(not job["match"]["eligible"] for job in data["jobs"])
+    ids = [job["id"] for job in data["jobs"]]
+    jobs.bridge["armed"] = True
+    receipt = await jobs.contact(ids, task["id"])
+    assert receipt["accepted"] == []
+    assert receipt["skipped"] == ids
+    assert {item["message"] for item in receipt["batch"]["items"]} == {
+        "这个任务仅初筛了列表，完整 JD 未核实"
+    }
+    assert {c["type"] for c in await jobs.commands()} == {"search"}
+
+
+async def test_resume_recovers_cached_ai_candidates_before_reading_more_listings(
+    container, monkeypatch
+):
+    jobs = container.jobs
+    output = plan_output(1, total=1, strategy="sequential", rotationRequested=False)
+    group = output["groups"][2]
+    group.update(roles=["AI应用工程师"], queries=["LLM应用"])
+    output["groups"] = [group]
+    await model_plan(container, monkeypatch, output)
+    task = await jobs.create_task(TaskInput(prompt="上海 AI 应用开发找两个岗位"))
+    search = await jobs.next_command()
+    await jobs.command_result(
+        search["id"], {"ok": False, "uncertain": False, "code": "PAGE_NOT_ACTIVE"}
+    )
+
+    rows = [
+        job_row("valid", "ai", title="大模型应用开发工程师"),
+        job_row("spare", "ai", title="AI应用架构师"),
+        job_row("sales", "ai", title="AI应用开发销售顾问"),
+        job_row("unseen", "ai", title="AI应用架构师"),
+        job_row("low", "ai", title="AI应用架构师", salaryText="10-15K"),
+    ]
+    async with jobs.db.transaction() as s:
+        state = await require(s, "search_state", task["id"])
+        state.pop("aiTitleRuleVersion")
+        state["seenIds"] = sorted(r["externalId"] for r in rows if "unseen" not in r["url"])
+        old_query_stats = copy.deepcopy(state["queries"])
+        await put(s, "search_state", state)
+        for index, row in enumerate(rows):
+            await put(
+                s,
+                "job_listing",
+                {
+                    "id": job_id("boss", row["externalId"], "live"),
+                    "mode": "live",
+                    "fetchedAt": f"2026-01-01T10:00:{59 - index:02}+08:00",
+                    "data": JobInput.model_validate(row).model_dump(),
+                },
+            )
+
+    await jobs.resume_task(task["id"])
+    await jobs.resume_task(task["id"])
+    async with jobs.db.read() as s:
+        state = await require(s, "search_state", task["id"])
+        assert state["queries"] == old_query_stats
+        assert state["accepted"] == {}
+        assert state["pending"] == {job_id("boss", rows[0]["externalId"], "live"): "ai"}
+    detail = await jobs.next_command()
+    assert detail["type"] == "detail" and detail["args"]["url"] == rows[0]["url"]
+    assert [c["type"] for c in await jobs.commands()].count("detail") == 1
+    assert {c["type"] for c in await jobs.commands()} == {"search", "detail"}
+    await result(jobs, detail, data={"salaryText": "10-15K", "description": "职位职责" * 40})
+    detail = await jobs.next_command()
+    assert detail["type"] == "detail" and detail["args"]["url"] == rows[1]["url"]
+    await result(jobs, detail)
+    assert await jobs.next_command() is None
+    assert (await jobs.dashboard("live"))["tasks"][0]["searchProgress"]["found"] == 1
 
 
 async def test_underfilled_direction_falls_back_and_another_direction_can_exceed_its_target(
@@ -318,8 +442,9 @@ async def test_unhandled_constraints_are_visible_and_do_not_start_search(
     assert await container.jobs.commands() == []
 
 
+@pytest.mark.parametrize("managed_browser", [False, True])
 async def test_history_including_archived_jobs_is_excluded_and_does_not_consume_a_slot(
-    container, monkeypatch
+    container, monkeypatch, managed_browser
 ):
     service = container.jobs
     old = job_row("old", description="旧版完整JD" * 30)
@@ -330,8 +455,17 @@ async def test_history_including_archived_jobs_is_excluded_and_does_not_consume_
         await put(session, "job", prior)
     await model_plan(container, monkeypatch, plan_output(1))
     task = await service.create_task(TaskInput(prompt=PROMPT))
-    command = await service.next_command()
-    assert old["externalId"] in command["args"]["excludeIds"]
+    command = await service.next_command(prepare_search_plan=not managed_browser)
+    if managed_browser:
+        assert "excludeIds" not in command["args"]
+        read_args = await service.search_plan(task["id"], command)
+    else:
+        read_args = command["args"]
+    assert old["externalId"] in read_args["excludeIds"]
+    async with service.db.read() as session:
+        stored = await require(session, "command", command["id"])
+        assert "excludeIds" not in stored["args"] and "cursor" not in stored["args"]
+        assert stored["args"]["cursorKey"]
     await result(service, command, [old, job_row("fresh")], meta={"stopReason": "target_reached"})
     await result(service, await service.next_command())
     data = await service.dashboard("live")

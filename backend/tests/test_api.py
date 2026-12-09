@@ -71,6 +71,54 @@ def test_boss_connection_api_origin_and_permission_gate(tmp_path):
         assert not client.post("/api/connectors/boss/disconnect", json={}).json()["connected"]
 
 
+def test_liepin_import_updates_listing_with_jd_without_queueing_boss_work(tmp_path):
+    with TestClient(create_app(Settings(data_dir=tmp_path))) as client:
+        path = "/api/bridge/liepin/import"
+        token = client.get("/api/bridge/pairing").json()["token"]
+        origin = "chrome-extension://" + "a" * 32
+        auth = {"Authorization": f"Bearer {token}", "Origin": origin}
+        row = {
+            "platform": "liepin",
+            "externalId": "tracking-id",
+            "url": "https://www.liepin.com/job/123.shtml?tracking=1",
+            "title": "大模型应用工程师",
+            "company": "测试公司",
+            "city": "上海",
+            "salaryText": "25-40k",
+        }
+        assert (
+            client.post(path, json={"jobs": [row]}, headers={"Origin": origin}).status_code == 401
+        )
+        fake = {**row, "url": "https://www.liepin.com.evil.example/job/123.shtml"}
+        assert client.post(path, json={"jobs": [fake]}, headers=auth).status_code == 400
+
+        response = client.post(path, json={"jobs": [row, row]}, headers=auth)
+        assert response.status_code == 200
+        task = response.json()["task"]
+        assert task["counts"] == {"collected": 1, "detailed": 0, "matched": 0}
+        transcript = client.get(f"/api/conversations/{task['conversationId']}").json()
+        assert transcript["tasks"][0]["id"] == task["id"]
+        original = client.get("/api/dashboard").json()["jobs"][0]
+
+        description = "参与 AI 应用研发，设计并维护基于检索增强生成的业务工作流。" * 5
+        detail = {**row, "externalId": "123", "description": description}
+        assert client.post(path, json={"jobs": [detail]}, headers=auth).status_code == 200
+        assert client.post(path, json={"jobs": [row]}, headers=auth).status_code == 200
+        jobs = client.get("/api/dashboard").json()["jobs"]
+        assert len(jobs) == 1
+        job = jobs[0]
+        assert job["id"] == original["id"]
+        assert job["url"] == "https://www.liepin.com/job/123.shtml"
+        assert job["description"] == description
+        assert job["match"]["eligible"]
+        blocked = client.post("/api/contact", json={"jobIds": [job["id"]]})
+        assert blocked.status_code == 200
+        assert blocked.json()["accepted"] == []
+        assert blocked.json()["skipped"] == [job["id"]]
+        assert "招呼" in blocked.json()["batch"]["items"][0]["message"]
+        assert client.get("/api/commands").json()["commands"] == []
+
+
 def test_extension_heartbeat_syncs_verified_platform_quota_separately_from_local_sends(tmp_path):
     from app.infra.db import today
 
@@ -102,10 +150,13 @@ def test_extension_heartbeat_syncs_verified_platform_quota_separately_from_local
 def test_contact_api_returns_actionable_send_permission_error_without_queuing(tmp_path):
     app = create_app(Settings(data_dir=tmp_path, chrome_path="/missing/chrome"))
     with TestClient(app) as client:
+
         async def seed_live_job():
             service = app.state.container.jobs
             await service.create_task(TaskInput(prompt="上海22-30K前端", mode="demo"))
-            job = next(j for j in (await service.dashboard("demo"))["jobs"] if j["match"]["eligible"])
+            job = next(
+                j for j in (await service.dashboard("demo"))["jobs"] if j["match"]["eligible"]
+            )
             row = JobInput.model_validate({k: job[k] for k in JobInput.model_fields})
             row.url = "https://www.zhipin.com/job_detail/permission-fixture.html"
             row.externalId = "permission-fixture"

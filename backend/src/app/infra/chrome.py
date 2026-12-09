@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import socket
+import tempfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -131,7 +132,7 @@ class ChromePage:
                 self.context.main_frames[self.id] = result["frameId"]
             await self.loaded.wait()
 
-    async def evaluate(self, expression: str, arg: Any = None) -> Any:
+    async def evaluate(self, expression: str, arg: Any = None, *, timeout: float = 150) -> Any:
         if arg is not None:
             expression = f"({expression})({json.dumps(arg, ensure_ascii=False)})"
         result = await self.call(
@@ -141,7 +142,7 @@ class ChromePage:
                 "returnByValue": True,
                 "awaitPromise": True,
             },
-            timeout=150,
+            timeout=timeout,
         )
         if result.get("exceptionDetails"):
             raise ChromeError("BOSS 页面脚本执行失败或正在跳转")
@@ -244,12 +245,75 @@ class ChromeContext:
         await asyncio.gather(*self.attaching.values(), return_exceptions=True)
 
 
+def _valid_endpoint(endpoint: str, port: int) -> bool:
+    try:
+        parsed = urlparse(endpoint)
+        return (
+            parsed.scheme == "ws"
+            and parsed.hostname == "127.0.0.1"
+            and parsed.port == port
+            and 0 < port < 65536
+            and parsed.path.startswith("/devtools/browser/")
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        return False
+
+
+async def _browser_context(endpoint: str) -> ChromeContext:
+    browser_socket = await connect(endpoint, max_size=16 * 1024 * 1024, proxy=None, open_timeout=3)
+    context = ChromeContext(Connection(browser_socket))
+    try:
+        await context.initialize()
+    except BaseException:
+        await context.connection.close()
+        raise
+    return context
+
+
+async def _resume_chrome(directory: Path) -> ChromeContext | None:
+    """Only reconnect to the exact browser previously launched for this profile."""
+    try:
+        endpoint = json.loads((directory / "fkjob-control.json").read_text())["endpoint"]
+        if not isinstance(endpoint, str):
+            return None
+        port = urlparse(endpoint).port
+        if port is None or not _valid_endpoint(endpoint, port):
+            return None
+        async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
+            response = await client.get(f"http://127.0.0.1:{port}/json/version")
+            response.raise_for_status()
+            # A recycled port may belong to a different Chrome/profile. Never
+            # attach unless the browser's unique endpoint also matches.
+            if response.json().get("webSocketDebuggerUrl") != endpoint:
+                return None
+    except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError):
+        return None
+    try:
+        return await _browser_context(endpoint)
+    except Exception as exc:
+        raise ChromeError(
+            "专用 Chrome 仍在运行但暂时无法连接，请关闭 FKJOB 专用窗口后重试"
+        ) from exc
+
+
 @asynccontextmanager
 async def launch_chrome(
     profile: str, *, executable_path: str, headless: bool = False, **_: Any
 ) -> AsyncIterator[ChromeContext]:
     directory = Path(profile)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Reloading/crashing the backend can leave native Chrome alive, retaining
+    # its profile lock. Reattach before launching: a second Chrome process
+    # otherwise forwards about:blank to the first process and immediately exits.
+    existing = await _resume_chrome(directory)
+    if existing is not None:
+        try:
+            yield existing
+        finally:
+            await existing.close()
+        return
     # Chrome's special --remote-debugging-port=0 mode enables its WebDriver
     # indicator, even without a WebDriver client. Choose an available loopback
     # port explicitly so native Chrome keeps its ordinary browser environment.
@@ -286,19 +350,15 @@ async def launch_chrome(
                     break
                 except (httpx.HTTPError, ValueError, KeyError):
                     await asyncio.sleep(0.1)
-        parsed = urlparse(endpoint)
-        if (
-            parsed.scheme != "ws"
-            or parsed.hostname != "127.0.0.1"
-            or parsed.port != port
-            or not parsed.path.startswith("/devtools/browser/")
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
+        if not _valid_endpoint(endpoint, port):
             raise ChromeError("Chrome 本机控制地址无效")
-        browser_socket = await connect(endpoint, max_size=16 * 1024 * 1024, proxy=None)
-        context = ChromeContext(Connection(browser_socket))
-        await context.initialize()
+        # Persist before CDP initialization so a reload during attachment can
+        # recover the same browser. The file contains only a local endpoint.
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as file:
+            json.dump({"endpoint": endpoint}, file)
+            snapshot = Path(file.name)
+        snapshot.replace(directory / "fkjob-control.json")
+        context = await _browser_context(endpoint)
         yield context
     finally:
         if context:

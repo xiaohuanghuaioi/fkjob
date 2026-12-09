@@ -15,6 +15,8 @@ from app.main import create_app
 
 def settings(tmp_path, **overrides):
     overrides.setdefault("boss_wait_variation_ratio", 0)
+    overrides.setdefault("boss_read_rest_variation_ratio", overrides["boss_wait_variation_ratio"])
+    overrides.setdefault("boss_greet_wait_variation_ratio", overrides["boss_wait_variation_ratio"])
     overrides.setdefault("boss_rest_every", 20)
     overrides.setdefault("boss_read_step_seconds", 5)
     return Settings(
@@ -31,16 +33,100 @@ def test_load_reduction_defaults_and_policy_are_shared_with_both_executors(tmp_p
         "BOSS_READ_INTERVAL_SECONDS",
         "BOSS_SEND_INTERVAL_SECONDS",
         "BOSS_REST_SECONDS",
+        "BOSS_READ_REST_SECONDS",
+        "BOSS_READ_REST_VARIATION_RATIO",
+        "BOSS_GREET_REST_SECONDS",
+        "BOSS_GREET_WAIT_VARIATION_RATIO",
     ):
         monkeypatch.delenv("FKJOB_" + name, raising=False)
     config = Settings(data_dir=tmp_path, _env_file=None)
     shared = boss_pacing.policy(config)
-    assert shared["readIntervalSeconds"] == 30
+    assert shared["readIntervalSeconds"] == 20
     assert shared["sendIntervalSeconds"] == 45
     assert shared["restEvery"] == 10
     assert shared["restSeconds"] == 600
+    assert shared["readRestSeconds"] == 60
+    assert shared["readRestVariationRatio"] == 0.5
+    assert shared["greetRestSeconds"] == 90
+    assert shared["greetWaitVariationRatio"] == 0
     assert shared["scrollIntervalMs"] == 20000
-    assert shared["maxSearchLoadActions"] == 1
+    assert shared["maxSearchLoadActions"] == 20
+
+
+@pytest.mark.parametrize(
+    "first_action,rest_seconds", [("search", 135), ("greet", 600), ("resume", 1200)]
+)
+def test_read_rest_applies_only_to_read_bursts(tmp_path, monkeypatch, first_action, rest_seconds):
+    config = Settings(
+        data_dir=tmp_path,
+        boss_read_rest_seconds=90,
+        boss_rest_seconds=600,
+        boss_rest_every=10,
+        boss_wait_variation_ratio=1,
+    )
+    monkeypatch.setattr(boss_pacing.random, "uniform", lambda low, high: high)
+    clock = datetime.fromisoformat("2026-11-16T10:00:00+08:00")
+    state = None
+    for action in [first_action, *(["detail"] * 9)]:
+        state = boss_pacing.window(state, action, clock.isoformat(), config, finished=False)
+        state = boss_pacing.window(state, action, clock.isoformat(), config, finished=True)
+        remaining = boss_pacing.remaining(state, clock.isoformat())
+        clock += timedelta(seconds=remaining)
+
+    assert state["reason"] == "rest"
+    assert remaining == rest_seconds
+
+
+@pytest.mark.parametrize("upper", [False, True])
+@pytest.mark.parametrize("action", ["search", "detail"])
+def test_read_burst_rests_60_to_90_seconds_without_shortening_page_intervals(
+    tmp_path, monkeypatch, upper, action
+):
+    config = Settings(
+        data_dir=tmp_path,
+        boss_read_interval_seconds=20,
+        boss_read_rest_seconds=60,
+        boss_read_rest_variation_ratio=0.5,
+        boss_rest_every=10,
+        boss_wait_variation_ratio=1,
+        _env_file=None,
+    )
+    monkeypatch.setattr(boss_pacing.random, "uniform", lambda low, high: high if upper else low)
+    clock = datetime.fromisoformat("2026-11-25T10:00:00+08:00")
+    state = None
+    for index in range(10):
+        state = boss_pacing.window(state, action, clock.isoformat(), config, finished=False)
+        clock += timedelta(seconds=2)
+        state = boss_pacing.window(state, action, clock.isoformat(), config, finished=True)
+        wait = boss_pacing.remaining(state, clock.isoformat())
+        if index < 9:
+            assert state["reason"] == "interval"
+            assert wait == (40 if upper else 20)
+        else:
+            assert state["reason"] == "rest"
+            assert wait == (90 if upper else 60)
+        clock += timedelta(seconds=wait)
+
+
+def test_32_greetings_fit_half_an_hour_at_observed_execution_times(tmp_path):
+    config = Settings(
+        data_dir=tmp_path,
+        boss_send_interval_seconds=45,
+        boss_greet_rest_seconds=90,
+        boss_greet_wait_variation_ratio=0,
+        boss_rest_every=10,
+    )
+    start = datetime.fromisoformat("2026-11-22T18:15:10+08:00")
+    clock = start
+    state = None
+    for index in range(32):
+        state = boss_pacing.window(state, "greet", clock.isoformat(), config, finished=False)
+        clock += timedelta(seconds=4)  # Rounded up from the last batch's longest operation.
+        state = boss_pacing.window(state, "greet", clock.isoformat(), config, finished=True)
+        if index < 31:
+            clock += timedelta(seconds=boss_pacing.remaining(state, clock.isoformat()) + 2)
+
+    assert clock - start <= timedelta(minutes=30)
 
 
 @pytest.mark.parametrize("pick_upper", [False, True])

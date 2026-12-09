@@ -46,11 +46,18 @@ async def complete_search(jobs, cmd, rows, **meta):
     )
 
 
-async def test_sparse_batches_expand_and_productive_query_continues_without_sending(setup):
+@pytest.mark.parametrize("next_query", [None, "React前端"])
+async def test_sparse_batches_expand_and_keep_the_active_keyword(setup, next_query):
     container, task, command = setup
     jobs = container.jobs
     rows = [job_row("good")] + [job_row(f"low{i}", salaryText="5-8K") for i in range(9)]
-    await complete_search(jobs, command, rows, observed=30, duplicateCount=20)
+    original = command["args"]["query"]
+    cursor = {
+        "url": f"https://www.zhipin.com/web/geek/jobs?query={original}&city=101020100",
+        "scrollTop": 1800,
+        "tailIds": [rows[-1]["externalId"]],
+    }
+    await complete_search(jobs, command, rows, observed=30, duplicateCount=20, cursor=cursor)
     detail = await jobs.next_command()
     assert detail["type"] == "detail"
     await jobs.command_result(
@@ -63,17 +70,77 @@ async def test_sparse_batches_expand_and_productive_query_continues_without_send
     )
     async with jobs.db.transaction() as s:
         current = await require(s, "task", task["id"])
-        next_cmd = await jobs.search.schedule_selected(
-            s, current, "frontend", "React前端", "continue-productive"
-        )
-        assert next_cmd["args"]["query"] == command["args"]["query"]
-        assert next_cmd["args"]["requestedQuery"] == "React前端"
-        assert next_cmd["args"]["maxJobs"] == 30
         state = await require(s, "search_state", task["id"])
+        assert jobs.search.continuation(state, "frontend")["query"] == original
+        selected = next_query or original
+        next_cmd = await jobs.search.schedule_selected(
+            s, current, "frontend", selected, "select-keyword"
+        )
+        assert next_cmd["args"]["query"] == original
+        assert next_cmd["args"]["maxJobs"] == 30
+        read_plan = await jobs.search.read_plan(s, current, next_cmd)
+        assert read_plan["cursor"] == cursor
         assert state["queries"]["frontend"][0]["lastBatch"]["verified"] == 1
         assert current["searchProgress"]["found"] == 1
         assert not [c for c in await items(s, "command") if c["type"] == "greet"]
         assert not jobs.bridge["armed"]
+    if next_query:
+        await jobs.task_action(task["id"], "pause")
+        await jobs.resume_task(task["id"])
+        async with jobs.db.read() as s:
+            retried = await require(s, "command", next_cmd["id"])
+            assert retried["status"] == "queued"
+            assert retried["args"]["query"] == original
+
+
+async def test_search_progress_exposes_scroll_and_load_telemetry(setup):
+    container, task, command = setup
+    jobs = container.jobs
+    cursor = {
+        "url": "https://www.zhipin.com/web/geek/jobs?query=前端&city=101020100",
+        "scrollTop": 2400,
+        "tailIds": ["/job_detail/good.html"],
+    }
+    await complete_search(
+        jobs,
+        command,
+        [job_row("good")],
+        observed=18,
+        uniqueObserved=7,
+        duplicateCount=11,
+        newCards=1,
+        loadActions=3,
+        successfulLoads=2,
+        failedLoads=1,
+        scrollTopBefore=1800,
+        scrollTopAfter=2400,
+        bottomRetry={"attempted": True, "from": 1800, "to": 2400, "loadedNew": True},
+        cursor=cursor,
+    )
+    detail = await jobs.next_command()
+    assert detail["type"] == "detail"
+    await jobs.command_result(
+        detail["id"],
+        {
+            "ok": True,
+            "uncertain": False,
+            "data": {"description": JD},
+        },
+    )
+    async with jobs.db.read() as s:
+        current = await require(s, "task", task["id"])
+        latest = current["searchProgress"]["groups"][0]["latestBatch"]
+        assert latest["query"] == command["args"]["query"]
+        assert latest["observed"] == 18
+        assert latest["uniqueObserved"] == 7
+        assert latest["duplicates"] == 11
+        assert latest["newCards"] == 1
+        assert latest["loadActions"] == 3
+        assert latest["successfulLoads"] == 2
+        assert latest["failedLoads"] == 1
+        assert latest["scrollTopBefore"] == 1800
+        assert latest["scrollTopAfter"] == 2400
+        assert latest["bottomRetry"]["loadedNew"] is True
 
 
 async def test_cursor_survives_restart_but_isolated_from_account_and_filter_changes(setup):
@@ -184,7 +251,7 @@ def test_explicit_history_reread_does_not_inherit_another_tasks_position():
     assert cursor_key(one, "前端", "account") != cursor_key(two, "前端", "account")
 
 
-async def test_repeated_unchanged_position_defers_path_and_selects_another_query(setup):
+async def test_repeated_unchanged_legacy_position_cannot_switch_keywords(setup):
     container, task, command = setup
     jobs = container.jobs
     cursor = {
@@ -211,14 +278,14 @@ async def test_repeated_unchanged_position_defers_path_and_selects_another_query
             {"query": "React前端", "scanned": 0, "exhausted": False, "stopReason": ""}
         )
         await put(session, "search_state", state)
-        next_cmd = await jobs.search.schedule_selected(
-            session, current, "frontend", command["args"]["query"], "avoid-stalled-query"
-        )
-        assert next_cmd["args"]["query"] == "React前端"
+        with pytest.raises(ValueError, match="列表加载停滞"):
+            await jobs.search.schedule_selected(
+                session, current, "frontend", "React前端", "avoid-stalled-query"
+            )
         assert not [c for c in await items(session, "command") if c["type"] == "greet"]
 
 
-async def test_duplicate_heavy_but_advancing_pages_remain_readable(setup):
+async def test_duplicate_heavy_advancing_pages_release_lock_without_claiming_exhaustion(setup):
     container, task, command = setup
     jobs = container.jobs
     await complete_search(jobs, command, [], stopReason="load_limit")
@@ -247,7 +314,45 @@ async def test_duplicate_heavy_but_advancing_pages_remain_readable(setup):
         choice = state["queries"]["frontend"][0]
         assert not choice["deferred"] and not choice["exhausted"]
         assert choice["lastBatch"]["advanced"]
-        assert jobs.search.continuation(state, "frontend")["query"] == command["args"]["query"]
+        assert jobs.search.continuation(state, "frontend") is None
+        assert jobs.search.active_path(state) is None
+
+
+async def test_paced_chunks_skip_a_stalled_path_on_resume(setup):
+    container, task, command = setup
+    jobs = container.jobs
+    cursor = {
+        "url": "https://www.zhipin.com/web/geek/jobs?query=前端&city=101020100",
+        "scrollTop": 500,
+        "tailIds": ["old-result"],
+    }
+    await complete_search(jobs, command, [], stopReason="load_limit", cursor=cursor)
+    async with jobs.db.transaction() as session:
+        current = await require(session, "task", task["id"])
+        for count in (5, 10, 15, 20):
+            reason = "loading_stalled" if count == 20 else "load_limit"
+            batch = {
+                **command,
+                "id": f"stale-{count}",
+                "result": {
+                    "meta": {"stopReason": reason, "cursor": {**cursor, "staleLoads": count}}
+                },
+            }
+            await jobs.search.search_completed(session, current, batch)
+            state = await require(session, "search_state", task["id"])
+            choice = state["queries"]["frontend"][0]
+            assert not choice["exhausted"]
+            assert choice["deferred"] == (count == 20)
+            assert jobs.search.continuation(state, "frontend") is None
+    await jobs.task_action(task["id"], "pause")
+    await jobs.resume_task(task["id"])
+    async with jobs.db.read() as session:
+        state = await require(session, "search_state", task["id"])
+        choice = state["queries"]["frontend"][0]
+        assert not choice["exhausted"] and not choice["deferred"]
+        assert choice["yielded"] and choice["stopReason"] == "loading_stalled"
+        record = await require(session, "search_cursor", command["args"]["cursorKey"])
+        assert record["cursor"] == {**cursor, "staleLoads": 0}
 
 
 def test_low_yield_direction_releases_other_directions_without_declaring_exhaustion():
@@ -396,24 +501,23 @@ async def test_existing_progress_is_revalidated_once_without_erasing_read_histor
         assert (await jobs.search.initialize(session, current)) == migrated
 
 
-async def test_stalled_paths_do_not_authorize_claiming_all_jobs_exhausted(setup):
-    from test_search_plans import decision
-
+async def test_stalled_paths_require_resume_before_advancing(setup):
     container, task, command = setup
     jobs = container.jobs
     await complete_search(jobs, command, [], stopReason="loading_stalled")
     async with jobs.db.read() as session:
         current = await require(session, "task", task["id"])
-    result = await jobs.agent.act(
-        {
-            "taskId": task["id"],
-            "attempts": 1,
-            "history": [],
-            "observation": {"epoch": current.get("agentEpoch", 0)},
-            "decision": decision("finish_search", {"reason": "找不到了"}),
-        }
-    )
-    assert result["phase"] == "decide"
-    assert "不能认定没有岗位" in result["history"][-1]["content"]
+        search = await require(session, "search_state", task["id"])
+    assert current["status"] == "required_action"
+    assert "尚未读完" in current["message"]
+    assert not jobs.search.active_path(search)["exhausted"]
+    await jobs.agent.step(task["id"])
+    assert await jobs.next_command() is None
+
+    await jobs.resume_task(task["id"])
+    await jobs.agent.step(task["id"])
     async with jobs.db.read() as session:
-        assert (await require(session, "task", task["id"]))["status"] != "completed"
+        resumed = await require(session, "search_state", task["id"])
+        assert not resumed["queries"]["frontend"][0]["exhausted"]
+    retried = await jobs.next_command()
+    assert retried and retried["type"] == "search"

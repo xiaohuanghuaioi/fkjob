@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 import { createElement } from 'react';
-import { act, cleanup, renderHook } from '@testing-library/react';
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { useAgent } from '../src/features/agent/use-agent';
+
 import type { Dashboard, StateUpdate, Transcript } from '../shared/types';
+import { useAgent } from '../src/features/agent/use-agent';
 
 vi.mock('../src/components/ui/toast', () => ({ toast: { add: vi.fn() } }));
 

@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+
+import { toast } from '@/components/ui/toast';
 import { api, ApiError } from '@/lib/api';
 import { cacheResumeResult } from '@/lib/resume';
-import { toast } from '@/components/ui/toast';
+
 import type {
   BossConnection,
   Bridge,
@@ -14,11 +17,12 @@ import type {
   StateUpdate,
   Transcript,
   Resume,
-} from '../../../shared/types';
-import { createStateSync } from './state-sync';
+} from '@shared/types';
+
 import { contactBatchSummary } from './contact-progress';
 import { submitMessage } from './message-submit';
 import { reconcileQuota } from './quota';
+import { createStateSync } from './state-sync';
 
 export type Act = <T = unknown>(
   path: string,

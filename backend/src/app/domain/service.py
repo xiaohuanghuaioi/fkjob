@@ -31,6 +31,7 @@ from app.domain.greetings import (
     refresh_template,
     report_context,
 )
+from app.domain.library import generation_materials, library_source_current, material_facts
 from app.domain.matching import (
     classify_thread,
     greeting,
@@ -45,6 +46,7 @@ from app.domain.profile import load_profile, sync_report_facts
 from app.domain.resume import content_hash, render_template_pdf
 from app.domain.resume_template import (
     BASE_NAME,
+    LIBRARY_TEMPLATE_VERSION,
     TEMPLATE_VERSION,
     ResumeTemplate,
     resume_generation_current,
@@ -56,6 +58,8 @@ from app.domain.schemas import Criteria, JobInput, SearchPlan, SettingsInput, Ta
 from app.domain.search import PlannedSearch, job_criteria, plan_summary
 from app.domain.search_agent import SearchAgent
 from app.domain.search_cache import detail_snapshot
+from app.domain.search_queries import search_query
+from app.domain.search_workflow import liepin_paths, result_message, search_plan
 from app.domain.tailoring import job_focus
 from app.infra.db import (
     Database,
@@ -65,6 +69,7 @@ from app.infra.db import (
     StateChange,
     account_quota_rows,
     boss_account_key,
+    command_items,
     event,
     event_json,
     get,
@@ -75,9 +80,10 @@ from app.infra.db import (
     require,
     scoped_recipient,
     today,
+    trace,
     uid,
 )
-from app.infra.projection import can_continue_search
+from app.infra.projection import can_continue_search, public_record
 
 WRITES = {"greet", "resume"}
 COUNT_ONLY_LIMIT = re.compile(
@@ -88,6 +94,7 @@ DEFAULTS = {
     "dailyBudget": 150,
     "monitorReplies": False,
     "autoPrepareResume": True,
+    "searchBatchReview": False,
     "baseUrl": "https://api.deepseek.com/v1",
     "model": "deepseek-flash",
     "encryptedKey": "",
@@ -140,8 +147,12 @@ class JobService:
             guard = await get(s, "meta", "boss_access_guard")
             self.access_guard = guard if guard and guard.get("active") else None
             self._boss_pacing = await get(s, "meta", "boss_pacing")
-            if not await get(s, "meta", "settings"):
+            settings = await get(s, "meta", "settings")
+            if not settings:
                 await put(s, "meta", DEFAULTS)
+            elif settings.get("monitorReplies"):
+                settings["monitorReplies"] = False
+                await put(s, "meta", settings)
             if not await get(s, "meta", "profile"):
                 await put(s, "meta", load_profile(self.config.reports_dir))
             else:
@@ -173,9 +184,11 @@ class JobService:
         excluded = 0
         tasks = {task["id"]: task for task in await items(s, "task")}
         profile = await require(s, "meta", "profile")
-        commands = await items(s, "command")
+        commands = await command_items(s, types=("greet",), statuses=("queued",))
         affected_tasks: set[str] = set()
         for job in await items(s, "job"):
+            if job["platform"] == "liepin":
+                continue  # Keep explicitly imported records available even when they do not match.
             task = next((tasks[id] for id in reversed(job["taskIds"]) if id in tasks), None)
             if not task:
                 continue
@@ -319,9 +332,7 @@ class JobService:
         async with self.db.transaction() as s:
             if self.access_guard or not self.bridge_state()["ready"]:
                 return False
-            if self._history_reading or any(
-                c["status"] == "leased" for c in await items(s, "command")
-            ):
+            if self._history_reading or await command_items(s, statuses=("leased",)):
                 return False
             if boss_pacing.remaining(self._boss_pacing, now()):
                 return False
@@ -389,8 +400,8 @@ class JobService:
             event(s, "boss", "access.paused", stop_message(guard))
         # Keep unknown/confirmed outcomes intact. Only cancel writes that have
         # never been leased, so recovery cannot silently drain an old send queue.
-        for cmd in await items(s, "command"):
-            if cmd["status"] == "queued" and cmd["type"] in WRITES:
+        for cmd in await command_items(s, statuses=("queued",), types=tuple(WRITES)):
+            if cmd["status"] == "queued" and cmd["args"].get("source") != "liepin":
                 cmd.update(
                     status="canceled",
                     result={
@@ -439,7 +450,11 @@ class JobService:
 
     async def reconcile_tasks(self, s: AsyncSession) -> None:
         for task in await items(s, "task"):
-            if task["mode"] != "live" or task.get("conversationDeletedAt"):
+            if (
+                task["mode"] != "live"
+                or task.get("conversationDeletedAt")
+                or task.get("source") == "liepin"
+            ):
                 continue
             waiting = task["status"] == "required_action" and task["stage"] in {
                 "browser",
@@ -490,11 +505,16 @@ class JobService:
             row = await require(s, "meta", "settings")
             changed_host = url.hostname != urlparse(row["baseUrl"]).hostname
             row.update(value.model_dump(exclude={"apiKey"}))
+            row["monitorReplies"] = False
             if value.apiKey is not None:
                 row["encryptedKey"] = self.provider.encrypt(value.apiKey)
             elif changed_host:
                 row["encryptedKey"] = ""
             await put(s, "meta", row)
+            if not row.get("searchBatchReview", False):
+                from app.domain.search_review import continue_without_review
+
+                await continue_without_review(self, s)
             return self.public_settings(row)
 
     async def quota(self, s: AsyncSession) -> dict[str, Any]:
@@ -592,8 +612,8 @@ class JobService:
                 },
             )
             # Old queues must not start using the newly authenticated account.
-            for cmd in await items(s, "command"):
-                if cmd["type"] in WRITES and cmd["status"] == "queued":
+            for cmd in await command_items(s, statuses=("queued",), types=tuple(WRITES)):
+                if cmd["status"] == "queued" and cmd["args"].get("source") != "liepin":
                     cmd.update(
                         status="canceled",
                         result={
@@ -673,8 +693,8 @@ class JobService:
         await put(s, "meta", limit)
         # Unexecuted greetings can be selected again tomorrow. Do not leave
         # a live queue that could resume sending without a fresh user action.
-        for cmd in await items(s, "command"):
-            if cmd["type"] == "greet" and cmd["status"] == "queued":
+        for cmd in await command_items(s, statuses=("queued",), types=("greet",)):
+            if cmd["status"] == "queued" and cmd["args"].get("source") != "liepin":
                 cmd.update(
                     status="failed",
                     result={
@@ -716,7 +736,7 @@ class JobService:
                 if t["mode"] == mode and not t.get("conversationDeletedAt")
             ]
             for task in tasks:
-                task["canContinueSearch"] = can_continue_search(task)
+                task.update(public_record("task", task) or {})
             task_ids = {t["id"] for t in tasks}
             events = (await s.scalars(select(Event).order_by(Event.seq.desc()).limit(80))).all()
             # The preview/download endpoints fetch document bodies on demand.
@@ -820,7 +840,7 @@ class JobService:
     ) -> dict[str, Any]:
         cmd = {
             "id": uid("cmd"),
-            "accountKey": await boss_account_key(s),
+            "accountKey": "" if args.get("source") == "liepin" else await boss_account_key(s),
             "taskId": task,
             "jobId": job,
             "type": type,
@@ -836,7 +856,7 @@ class JobService:
             conversation = await self._conversation(s, id)
             tasks = [t for t in await items(s, "task") if t.get("conversationId", t["id"]) == id]
             for task in tasks:
-                task["canContinueSearch"] = can_continue_search(task)
+                task.update(public_record("task", task) or {})
             messages = [m for m in await items(s, "message") if m["conversationId"] == id]
             return {
                 **conversation,
@@ -938,7 +958,7 @@ class JobService:
             task_ids = {t["id"] for t in tasks}
             if conversation.get("deletedAt"):
                 return {"ok": True, "taskIds": sorted(task_ids)}
-            commands = [c for c in await items(s, "command") if c["taskId"] in task_ids]
+            commands = [c for task_id in task_ids for c in await command_items(s, task_id=task_id)]
             if any(c["status"] == "leased" and c["type"] in WRITES for c in commands):
                 raise ConversationBusy("此对话有正在发送的操作，请等待本次操作结束后再删除")
             deleted_at = now()
@@ -980,17 +1000,34 @@ class JobService:
             return {"ok": True, "taskIds": sorted(task_ids)}
 
     async def create_task(
-        self, value: TaskInput, *, chat_turn: str | None = None
+        self,
+        value: TaskInput,
+        *,
+        chat_turn: str | None = None,
+        source: str = "boss",
+        replace_search_id: str | None = None,
     ) -> dict[str, Any]:
+        source = value.connector or source
+        from app.domain.scheduling import scheduled_time
+
+        scheduled_at = scheduled_time(value.scheduledAt) if value.scheduledAt else None
+        if scheduled_at and value.mode != "live":
+            raise ValueError("演示模式不支持定时搜索")
         previous = None
         previous_plan = None
         if value.conversationId:
             history = await self.conversation(value.conversationId)
             if history["mode"] != value.mode:
                 raise ValueError("演示与真实求职使用独立会话")
-            if history["tasks"]:
-                previous = Criteria.model_validate(history["tasks"][-1]["criteria"])
-                previous_plan = history["tasks"][-1].get("searchPlan")
+            platform_tasks = [
+                task for task in history["tasks"] if task.get("source", "boss") == source
+            ]
+            if platform_tasks:
+                latest = platform_tasks[-1]
+                previous = Criteria.model_validate(latest["criteria"])
+                previous_plan = latest.get("searchPlan") or latest.get("liepinSearch", {}).get(
+                    "plan"
+                )
         criteria = value.criteria
         plan: SearchPlan | None = None
         parser = "rules"
@@ -1010,7 +1047,7 @@ class JobService:
                     if previous
                     else ""
                 )
-                plan = await self.provider.intent(settings, context + value.prompt)
+                plan = await self.provider.intent(settings, context + value.prompt, source)
                 criteria = plan.criteria()
                 parser = "model"
             except (ValueError, ValidationError):
@@ -1035,7 +1072,39 @@ class JobService:
             "counts": {"collected": 0, "detailed": 0, "matched": 0},
             "parser": parser,
         }
-        if plan:
+        if source == "liepin":
+            searches = (
+                list(
+                    dict.fromkeys(
+                        (search_query(query, plan.city, group), group.id)
+                        for group in plan.groups
+                        for query in group.queries
+                    )
+                )
+                if plan
+                else []
+            )
+            task.update(
+                source="liepin",
+                liepinSearch={
+                    "queries": [query for query, _ in searches]
+                    if plan
+                    else list(dict.fromkeys(criteria.roles)),
+                    "index": 0,
+                    **(
+                        {
+                            "groupIds": [group_id for _, group_id in searches],
+                            "plan": plan.model_dump(),
+                        }
+                        if plan
+                        else {}
+                    ),
+                },
+                stage="liepin",
+                message="猎聘搜索已排队",
+            )
+            liepin_paths(task)
+        elif plan:
             task["searchPlan"] = plan.model_dump()
             task["agentRuntime"] = "langgraph"
             task["agentEpoch"] = 0
@@ -1044,6 +1113,32 @@ class JobService:
             if chat_turn:
                 accepted = await require(s, "chat_turn", chat_turn)
                 task.update(turnId=chat_turn, createdAt=accepted["createdAt"])
+            if replace_search_id:
+                previous_task = await require(s, "task", replace_search_id)
+                if (
+                    previous_task.get("conversationId") != task["conversationId"]
+                    or previous_task["mode"] != task["mode"]
+                    or previous_task.get("source", "boss") != source
+                ):
+                    raise ValueError("只能更改当前对话和平台的搜索")
+                if previous_task["status"] in {"queued", "in_progress", "required_action"}:
+                    previous_task.update(
+                        status="required_action",
+                        stage="paused",
+                        message="按你的要求改搜，原搜索已暂停，结果已保留。",
+                        agentEpoch=previous_task.get("agentEpoch", 0) + 1,
+                        updatedAt=now(),
+                    )
+                    await put(s, "task", previous_task)
+                    for cmd in await command_items(
+                        s,
+                        task_id=replace_search_id,
+                        types=("search", "detail"),
+                        statuses=("queued",),
+                    ):
+                        cmd["status"] = "canceled"
+                        await self.save_command(s, cmd)
+                    event(s, replace_search_id, "search.user_switched", previous_task["message"])
             await put(s, "task", task)
             event(s, task["id"], "task.created", "求职任务已创建")
             # Task is the run; prompt and results retain a conversation/message boundary.
@@ -1057,6 +1152,8 @@ class JobService:
                     "createdAt": now(),
                 }
             )
+            if not chat_turn:
+                conversation["connector"] = source
             conversation["updatedAt"] = now()
             await put(s, "conversation", conversation)
             if not chat_turn:
@@ -1074,10 +1171,21 @@ class JobService:
                 )
             if plan:
                 event(s, task["id"], "task.planned", plan_summary(plan))
-            if value.mode == "demo":
+            if scheduled_at:
+                task.update(
+                    status="required_action",
+                    stage="scheduled",
+                    scheduledAt=scheduled_at,
+                    message=f"定时搜索已保存，将于 {scheduled_at}（北京时间）自动启动。",
+                )
+                if task.get("searchPlan"):
+                    await self.search.initialize(s, task)
+                await put(s, "task", task)
+                event(s, task["id"], "task.scheduled", task["message"])
+            elif value.mode == "demo":
                 await self.ingest(s, task, demo_jobs(task["id"]))
                 await self.finish_task(s, task)
-            else:
+            elif source != "liepin":
                 await self.start_search(s, task)
             if chat_turn:
                 await self.chat.complete_search(s, chat_turn, task)
@@ -1108,7 +1216,7 @@ class JobService:
                     "query": role,
                     "city": task["criteria"]["city"],
                     "maxJobs": task["criteria"]["budget"],
-                    "maxPages": 12,
+                    "maxPages": 20,
                 },
             )
         task["updatedAt"] = now()
@@ -1209,20 +1317,73 @@ class JobService:
                 return False
             command["leasedAt"] = now()
             rows = progress.get("data") or []
+            attempt_id = command.get("attemptId")
+            trace_step = int(command.get("traceStep", 0))
+            for receipt in progress.get("steps") or []:
+                if receipt.get("seq", 0) > trace_step:
+                    trace(
+                        s,
+                        task["id"],
+                        "search.page_step",
+                        receipt,
+                        command_id=command_id,
+                        attempt_id=attempt_id,
+                    )
+                    trace_step = max(trace_step, receipt["seq"])
+            command["traceStep"] = trace_step
+            diagnostic = {
+                key: progress.get(key)
+                for key in (
+                    "loads",
+                    "collected",
+                    "uniqueObserved",
+                    "recognizedCards",
+                    "unreadableCards",
+                    "successfulLoads",
+                    "failedLoads",
+                    "cursor",
+                    "stopReason",
+                )
+            }
+            if diagnostic != command.get("lastReadProgress"):
+                trace(
+                    s,
+                    task["id"],
+                    "search.progress",
+                    {**diagnostic, "data": rows, "observedData": progress.get("observedData")},
+                    command_id=command_id,
+                    attempt_id=attempt_id,
+                )
+                command["lastReadProgress"] = diagnostic
             if task.get("searchPlan"):
                 await self.search.save_cursor(s, command, progress)
-            if progress.get("collected") != command.get("progressCount"):
+            collected_changed = progress.get("collected") != command.get("progressCount")
+            observed_changed = progress.get("uniqueObserved") != command.get(
+                "progressObservedCount"
+            )
+            recognized_changed = progress.get("recognizedCards") != command.get(
+                "progressRecognizedCount"
+            )
+            if collected_changed or observed_changed or recognized_changed:
                 if task.get("searchPlan"):
-                    await self.search.ingest(s, task, command, rows)
+                    await self.search.ingest(
+                        s,
+                        task,
+                        command,
+                        rows,
+                        observation_rows=progress.get("observedData") or rows,
+                    )
                 else:
                     await self.ingest(s, task, rows, limit=task["criteria"]["budget"])
                 command["progressCount"] = progress.get("collected", 0)
+                command["progressObservedCount"] = progress.get("uniqueObserved")
+                command["progressRecognizedCount"] = progress.get("recognizedCards")
                 task.update(
                     status="in_progress",
                     stage="search",
                     message=(
                         f"正在收集岗位（{task['counts']['collected']}/{task['criteria']['budget']}），"
-                        "完成后逐条读取完整 JD 并排名"
+                        + self.search_verification_message(task)
                     ),
                     updatedAt=now(),
                 )
@@ -1235,14 +1396,20 @@ class JobService:
         jobs = [
             j for j in await items(s, "job") if task["id"] in j["taskIds"] and not j.get("archived")
         ]
-        candidates = sorted(
-            [j for j in jobs if j["match"]["eligible"]], key=lambda j: -j["match"]["score"]
+        list_only = search_plan(task).get("listOnly", False)
+        candidates = (
+            []
+            if list_only
+            else sorted(
+                [j for j in jobs if j["match"]["eligible"]], key=lambda j: -j["match"]["score"]
+            )
         )
         seen = set()
         count = 0
+        liepin_import = task.get("source") == "liepin"
         for job in candidates:
-            key = recipient(job)
-            if key in seen or count >= task["criteria"]["budget"]:
+            key = job["id"] if job["platform"] == "liepin" else recipient(job)
+            if key in seen or (not liepin_import and count >= task["criteria"]["budget"]):
                 continue
             seen.add(key)
             count += 1
@@ -1256,26 +1423,42 @@ class JobService:
             updatedAt=now(),
             counts={
                 "collected": len(jobs),
-                "detailed": sum(len(j["description"]) >= 80 for j in jobs),
+                "detailed": 0
+                if list_only
+                else sum(len(j["description"].strip()) >= 80 for j in jobs),
                 "matched": count,
             },
         )
-        if task.get("searchPlan"):
+        if liepin_import:
+            unavailable = sum(j.get("detailStatus") == "unavailable" for j in jobs)
+            if unavailable:
+                task["counts"]["unavailable"] = unavailable
+            task["message"] = result_message(task)
+        if task.get("searchPlan") and not liepin_import:
             progress = task["searchProgress"]
+            label = "列表初筛" if list_only else "已找到"
             task["message"] = (
-                f"已找到 {progress['found']}/{progress['target']} 个岗位；"
+                f"{label} {progress['found']}/{progress['target']} 个岗位；"
                 + "，".join(f"{g['name']} {g['found']}/{g['target']}" for g in progress["groups"])
             )
+            if list_only:
+                task["message"] += "。本任务未核实完整 JD，也未发送招呼。"
             if progress["found"] < progress["target"]:
+                search_state = await get(s, "search_state", task["id"])
+                queries = [
+                    query
+                    for group in (search_state or {}).get("queries", {}).values()
+                    for query in group
+                ]
                 task["message"] += (
-                    "。本轮可读取结果已用尽或达到读取上限，未收齐的分组未用其他岗位凑数。"
+                    "。本次关键词的结果已读完，符合条件的岗位未收齐。"
+                    if queries and all(query.get("exhausted") for query in queries)
+                    else "。本次搜索未收齐，尚未确认当前关键词的结果已读完。"
                 )
-        elif task["mode"] == "live" and len(jobs) < task["criteria"]["budget"]:
-            commands = [
-                c
-                for c in await items(s, "command")
-                if c["taskId"] == task["id"] and c["type"] == "search"
-            ]
+        elif (
+            not liepin_import and task["mode"] == "live" and len(jobs) < task["criteria"]["budget"]
+        ):
+            commands = await command_items(s, task_id=task["id"], types=("search",))
             reasons = {
                 ((c.get("result") or {}).get("meta") or {}).get("stopReason") for c in commands
             }
@@ -1303,6 +1486,10 @@ class JobService:
             )
         ):
             await self.greetings.enqueue(s, task)
+        if task.get("turnId"):
+            # The conversational agent owns this turn's answer. Search progress
+            # is already represented by the task and its UI card.
+            return
         await put(
             s,
             "message",
@@ -1321,14 +1508,25 @@ class JobService:
             task = await require(s, "task", id)
             if task.get("conversationDeletedAt"):
                 raise ConversationNotFound("对话已删除，不能继续原任务")
-            resumable_search = bool(
+            if action == "resume" and task["stage"] == "scheduled":
+                return task
+            if (
                 action == "resume"
-                and task["status"] == "completed"
-                and task.get("agentRuntime") == "langgraph"
-                and task.get("agentConclusion") == "已达到本轮60批读取上限"
-                and task.get("searchProgress", {}).get("found", 0)
-                < task.get("searchProgress", {}).get("target", 0)
-            )
+                and task.get("scheduledAt")
+                and not task.get("scheduleTriggeredAt")
+            ):
+                task.update(
+                    status="required_action",
+                    stage="scheduled",
+                    message=f"定时搜索已恢复，将于 {task['scheduledAt']}（北京时间）启动；已过时则尽快执行。",
+                    updatedAt=now(),
+                )
+                await put(s, "task", task)
+                event(s, id, "task.schedule_resumed", task["message"])
+                return task
+            if action == "resume" and (task.get("searchReview") or {}).get("status") == "pending":
+                return task
+            resumable_search = action == "resume" and can_continue_search(task)
             if task["status"] == "canceled" or (
                 task["status"] == "completed" and not resumable_search
             ):
@@ -1343,32 +1541,41 @@ class JobService:
                     else "任务已暂停；正在执行的动作完成后停止",
                     updatedAt=now(),
                 )
-                for cmd in await items(s, "command"):
-                    if cmd["taskId"] == id and cmd["status"] == "queued":
-                        cmd["status"] = "canceled"
-                        await self.save_command(s, cmd)
-                        await self.release(s, cmd)
+                for cmd in await command_items(s, task_id=id, statuses=("queued",)):
+                    cmd["status"] = "canceled"
+                    await self.save_command(s, cmd)
+                    await self.release(s, cmd)
+            elif action == "resume" and task.get("liepinSearch"):
+                task["liepinSearch"].pop("waitingFor", None)
+                paths = liepin_paths(task)
+                task["liepinSearch"]["index"] = next(
+                    (int(key) for key, path in paths.items() if not path["exhausted"]),
+                    len(task["liepinSearch"]["queries"]),
+                )
+                task.update(
+                    status="queued",
+                    stage="liepin",
+                    message="猎聘搜索已继续排队：保留原进度，先补全职位介绍，再继续收集符合条件的岗位。",
+                    updatedAt=now(),
+                )
             elif action == "resume" and not await self.wait_for_browser(s, task):
-                reads = [
-                    cmd
-                    for cmd in await items(s, "command")
-                    if cmd["taskId"] == id and cmd["type"] in {"search", "detail"}
-                ]
+                if task.get("searchPlan"):
+                    await self.search.resume_stalled(s, task)
+                reads = await command_items(s, task_id=id, types=("search", "detail"))
                 if not reads:
                     await self.start_search(s, task)
-                for cmd in await items(s, "command"):
-                    if (
-                        cmd["taskId"] == id
-                        and cmd["status"] in {"failed", "canceled"}
-                        and cmd["type"] not in WRITES
-                        and not cmd["args"].get("searchSuperseded")
-                    ):
+                for cmd in await command_items(s, task_id=id, statuses=("failed", "canceled")):
+                    if cmd["type"] not in WRITES and not cmd["args"].get("searchSuperseded"):
                         await self.search.repair_retry(s, task, cmd)
                         if cmd["args"].get("searchSuperseded"):
                             continue
                         if cmd["type"] == "search" and cmd["status"] == "failed":
-                            # Restore the document instead of inspecting a stale tab.
-                            cmd["args"]["restoreSearchPage"] = True
+                            # A valid list can still be open at the previous scroll position.
+                            result = cmd.get("result") or {}
+                            if result.get("code") in {"PAGE_NOT_ACTIVE", "READ_PAUSED"}:
+                                cmd["args"].pop("restoreSearchPage", None)
+                            else:
+                                cmd["args"]["restoreSearchPage"] = True
                         cmd["status"] = "queued"
                         await self.save_command(s, cmd)
                 task.update(
@@ -1378,6 +1585,8 @@ class JobService:
                     updatedAt=now(),
                 )
                 await put(s, "task", task)
+                if task.get("searchPlan"):
+                    await self.search.recover_cached_ai_titles(s, task)
                 await self.advance(s, task)
             await put(s, "task", task)
             event(s, id, "task." + action, task["message"])
@@ -1395,6 +1604,12 @@ class JobService:
                 return task
             if task["status"] == "completed" and not can_continue_search(task):
                 return task
+
+            if task.get("scheduledAt") and not task.get("scheduleTriggeredAt"):
+                return await self.task_action(id, "resume")
+
+            if task.get("liepinSearch"):
+                return await self.task_action(id, "resume")
 
             if task["mode"] == "live" and self.access_guard:
                 return await self.task_action(id, "resume")
@@ -1421,13 +1636,15 @@ class JobService:
         jobs = [
             j for j in await items(s, "job") if task["id"] in j["taskIds"] and not j.get("archived")
         ]
-        task["counts"]["detailed"] = sum(len(j["description"]) >= 80 for j in jobs)
+        if not (task.get("searchPlan") or {}).get("listOnly"):
+            task["counts"]["detailed"] = sum(len(j["description"]) >= 80 for j in jobs)
         await put(s, "task", task)
-        cmds = [
-            c
-            for c in await items(s, "command")
-            if c["taskId"] == task["id"] and c["type"] not in WRITES
-        ]
+        cmds = await command_items(
+            s,
+            task_id=task["id"],
+            types=("search", "detail", "messages"),
+            statuses=("failed", "queued", "leased"),
+        )
         failed = next((c for c in cmds if c["status"] == "failed"), None)
         active = task["status"] in {"queued", "in_progress"}
         if failed and (active or task["stage"] in {"browser", "connect"}):
@@ -1439,6 +1656,14 @@ class JobService:
                 message=f"读取已暂停：{reason}。处理后点击继续，系统不会自动重试。",
                 updatedAt=now(),
             )
+            task["readError"] = {
+                "commandId": failed["id"],
+                "attemptId": failed.get("attemptId"),
+                "code": result.get("code"),
+                "message": reason,
+                "stage": (result.get("meta") or {}).get("stage"),
+                "validationErrors": (result.get("meta") or {}).get("validationErrors", []),
+            }
             await put(s, "task", task)
             event(s, task["id"], "task.read_paused", task["message"])
             return
@@ -1446,9 +1671,36 @@ class JobService:
             return
         if await self.wait_for_browser(s, task):
             return
+        path = None
+        if task.get("searchPlan"):
+            state = await require(s, "search_state", task["id"])
+            if state.get("aiTitleRecoveryPending") and not any(
+                c["status"] == "leased" or c["type"] == "detail" for c in cmds
+            ):
+                await self.search.recover_cached_ai_titles(s, task)
+                state = await require(s, "search_state", task["id"])
+                cmds = await command_items(
+                    s,
+                    task_id=task["id"],
+                    types=("search", "detail", "messages"),
+                    statuses=("queued", "leased"),
+                )
+            path = self.search.active_path(state)
+            if len(state["accepted"]) >= task["searchProgress"]["target"] and not any(
+                c["status"] == "leased" for c in cmds
+            ):
+                for cmd in cmds:
+                    if cmd["type"] == "search":
+                        cmd["status"] = "canceled"
+                        cmd["args"]["searchSuperseded"] = True
+                        await self.save_command(s, cmd)
+                cmds = [cmd for cmd in cmds if cmd["type"] != "search"]
         if any(c["status"] in {"queued", "leased"} for c in cmds):
             running = next((c for c in cmds if c["status"] == "leased"), None)
-            pending = running or next(c for c in cmds if c["status"] == "queued")
+            pending = running or next(
+                (c for c in cmds if c["type"] == "detail" and c["args"].get("recoveredListing")),
+                cmds[0],
+            )
             detail = pending["type"] == "detail"
             if detail:
                 message = (
@@ -1459,7 +1711,7 @@ class JobService:
             elif running:
                 message = (
                     f"正在收集岗位（{task['counts']['collected']}/{task['criteria']['budget']}），"
-                    "完成后逐条读取完整 JD 并排名"
+                    + self.search_verification_message(task)
                 )
             else:
                 message = "搜索已排队，等待浏览器开始读取岗位"
@@ -1470,6 +1722,26 @@ class JobService:
                 updatedAt=now(),
             )
             await put(s, "task", task)
+            return
+        if (
+            path
+            and path.get("deferred")
+            and len(state["accepted"]) < task["searchProgress"]["target"]
+        ):
+            batch = path.get("lastBatch", {})
+            loads = batch.get("failedLoads", 0)
+            unchanged = f"（{loads} 次加载没有新卡片）" if loads else ""
+            task.update(
+                status="required_action",
+                stage="inspect",
+                message=(
+                    f"「{path['query']}」列表加载停滞{unchanged}，尚未读完。"
+                    "可检查页面后继续，或告诉我改搜哪个岗位。"
+                ),
+                updatedAt=now(),
+            )
+            await put(s, "task", task)
+            event(s, task["id"], "task.read_paused", task["message"])
             return
         if self.agent.managed(task):
             task.update(
@@ -1483,10 +1755,47 @@ class JobService:
         if task.get("searchPlan") and await self.search.schedule(s, task):
             await self.advance(s, task)
             return
-        if cmds:
+        if await command_items(s, task_id=task["id"], types=("search", "detail", "messages")):
             await self.finish_task(s, task)
 
-    async def import_jobs(self, rows: list[JobInput], task_id: str | None) -> dict[str, Any]:
+    @staticmethod
+    def search_verification_message(task: dict[str, Any]) -> str:
+        if (task.get("searchPlan") or {}).get("listOnly"):
+            return "仅列表初筛，完整 JD 未核实"
+        return "完成后逐条读取完整 JD 并排名"
+
+    async def import_liepin_jobs(self, rows: list[JobInput]) -> dict[str, Any]:
+        jobs: dict[str, JobInput] = {}
+        for row in rows:
+            try:
+                url = urlparse(row.url)
+            except ValueError:
+                raise ValueError("猎聘职位链接格式无效") from None
+            match = re.fullmatch(r"/job/([0-9]{1,30})\.shtml", url.path)
+            if (
+                row.platform != "liepin"
+                or not match
+                or url.scheme != "https"
+                or url.netloc.lower() not in {"liepin.com", "www.liepin.com"}
+            ):
+                raise ValueError("猎聘职位链接必须是 liepin.com 的 HTTPS 职位详情页")
+            if not row.title.strip() or not row.company.strip():
+                raise ValueError("猎聘职位必须有岗位名称和公司")
+            external_id = match[1]
+            previous = jobs.get(external_id)
+            if previous and len(previous.description) >= len(row.description):
+                continue
+            jobs[external_id] = row.model_copy(
+                update={
+                    "externalId": external_id,
+                    "url": f"https://www.liepin.com/job/{external_id}.shtml",
+                }
+            )
+        return await self.import_jobs(list(jobs.values()), None, liepin=True)
+
+    async def import_jobs(
+        self, rows: list[JobInput], task_id: str | None, *, liepin: bool = False
+    ) -> dict[str, Any]:
         async with self.db.transaction() as s:
             task = (
                 await require(s, "task", task_id)
@@ -1509,6 +1818,29 @@ class JobService:
                 raise ValueError("只能导入真实任务")
             if task.get("conversationDeletedAt"):
                 raise ConversationNotFound("对话已删除，不能导入原任务")
+            if liepin:
+                criteria = Criteria(
+                    roles=["前端工程师", "全栈工程师", "AI应用", "Agent", "智能体", "大模型应用"],
+                    salaryMin=25,
+                    salaryMax=40,
+                )
+                task.update(
+                    source="liepin",
+                    prompt="导入猎聘岗位",
+                    conversationId=task["id"],
+                    criteria=criteria.model_dump(),
+                )
+                await put(
+                    s,
+                    "conversation",
+                    {
+                        "id": task["id"],
+                        "title": task["prompt"],
+                        "mode": "live",
+                        "createdAt": task["createdAt"],
+                        "updatedAt": task["updatedAt"],
+                    },
+                )
             await put(s, "task", task)
             result = await self.ingest(s, task, [r.model_dump() for r in rows])
             await self.finish_task(s, task)
@@ -1535,8 +1867,11 @@ class JobService:
         async with self.db.transaction() as s:
             job = await require(s, "job", id)
             profile = await require(s, "meta", "profile")
-            sync_report_facts(profile, self.config.reports_dir)
-            await put(s, "meta", profile)
+            documents = await items(s, "library_document")
+            use_library = bool(documents) or job["mode"] == "live"
+            if not use_library:
+                sync_report_facts(profile, self.config.reports_dir)
+                await put(s, "meta", profile)
             settings = await require(s, "meta", "settings")
             if batch_id:
                 batch = await require(s, "greeting_batch", batch_id)
@@ -1550,19 +1885,30 @@ class JobService:
             raise ValueError("请先读取完整岗位 JD，再生成招呼")
         if not settings.get("encryptedKey"):
             raise ValueError("请先在设置中配置模型；当前招呼仍是规则模板")
-        facts = [
-            f
-            for f in profile["facts"]
-            if f["status"] == "confirmed" and not f["text"].startswith("参与")
-        ]
-        reports = report_context(self.config.reports_dir, job, profile["facts"])
-        if not reports:
-            raise ValueError("没有可用的个人项目报告，请检查报告目录及已确认经历")
-        supported = {id for report in reports for id in report["factIds"]}
-        facts = [f for f in facts if f["id"] in supported]
+        if use_library:
+            reports = generation_materials(documents, profile, job)
+            if not reports:
+                raise ValueError("请先在资料库导入简历或项目资料，再生成招呼")
+            facts = material_facts(reports)
+        else:
+            reports = report_context(self.config.reports_dir, job, profile["facts"])
+            if not reports:
+                raise ValueError("没有可用的个人项目报告，请检查报告目录及已确认经历")
+            supported = {id for report in reports for id in report["factIds"]}
+            facts = [
+                f
+                for f in profile["facts"]
+                if f["id"] in supported
+                and f["status"] == "confirmed"
+                and not f["text"].startswith("参与")
+            ]
         result = await self.provider.greeting(settings, job, facts, reports)
         sources = [r for r in reports if r["id"] in result.sourceIds]
-        fact_hashes = {f["id"]: fingerprint(f) for f in facts if f["id"] in result.factIds}
+        fact_hashes = (
+            {}
+            if use_library
+            else {f["id"]: fingerprint(f) for f in facts if f["id"] in result.factIds}
+        )
         async with self.db.transaction() as s:
             current = await require(s, "job", id)
             current_profile = await require(s, "meta", "profile")
@@ -1588,10 +1934,13 @@ class JobService:
                 for f in current_profile["facts"]
                 if f["status"] == "confirmed" and f["id"] in fact_hashes
             }
-            if current_hashes != fact_hashes or any(
-                not Path(r["source"]).is_file()
-                or hashlib.sha256(Path(r["source"]).read_bytes()).hexdigest() != r["hash"]
-                for r in sources
+            if (
+                current_hashes != fact_hashes
+                or (
+                    use_library
+                    and current_profile.get("libraryRevision") != profile.get("libraryRevision")
+                )
+                or not all(library_source_current(r) for r in sources)
             ):
                 raise ValueError("经历或报告在生成期间已改变，未保存旧版本招呼，请重试")
             current["greeting"] = result.text
@@ -1601,12 +1950,14 @@ class JobService:
                 "batchId": batch_id,
                 "model": settings["model"],
                 "generatedAt": now(),
-                "factIds": list(dict.fromkeys(result.factIds)),
+                "factIds": [] if use_library else list(dict.fromkeys(result.factIds)),
                 "factHashes": fact_hashes,
                 "jdHash": fingerprint(job_context(job)),
                 "positioning": job_focus(job),
                 "sources": sources,
             }
+            if use_library:
+                current["greetingMeta"]["libraryRevision"] = profile.get("libraryRevision")
             await put(s, "job", current)
             if batch_id:
                 row = next(r for r in batch["items"] if r["jobId"] == id)
@@ -1615,9 +1966,7 @@ class JobService:
                 if not batch["counts"]["pending"] and not batch["counts"]["active"]:
                     batch["status"] = "completed"
                 await put(s, "greeting_batch", batch)
-            event(
-                s, current["taskIds"][-1], "greeting.generated", "已结合 JD 与项目报告生成招呼草稿"
-            )
+            event(s, current["taskIds"][-1], "greeting.generated", "已结合 JD 与资料生成招呼草稿")
             return current
 
     async def analyze(self, id: str) -> dict[str, Any]:
@@ -1625,13 +1974,29 @@ class JobService:
             job = await require(s, "job", id)
             profile = await require(s, "meta", "profile")
             settings = await require(s, "meta", "settings")
-        result = await self.provider.analyze(
-            settings, job, [f for f in profile["facts"] if f["status"] == "confirmed"]
+            documents = await items(s, "library_document")
+        use_library = bool(documents) or job["mode"] == "live"
+        materials = generation_materials(documents, profile, job) if use_library else []
+        if use_library and not materials:
+            raise ValueError("请先在资料库导入简历或项目资料，再分析岗位")
+        facts = (
+            material_facts(materials)
+            if use_library
+            else [f for f in profile["facts"] if f["status"] == "confirmed"]
         )
+        result = await self.provider.analyze(settings, job, facts)
+        sources = [row for row in materials if row["factIds"][0] in result.factIds]
         async with self.db.transaction() as s:
             current = await require(s, "job", id)
             current_profile = await require(s, "meta", "profile")
-            if set(result.factIds) - {
+            if use_library:
+                if (
+                    current_profile.get("libraryRevision") != profile.get("libraryRevision")
+                    or not all(library_source_current(row) for row in sources)
+                    or job_context(current) != job_context(job)
+                ):
+                    raise ValueError("岗位或资料库在分析期间发生改变，请重试")
+            elif set(result.factIds) - {
                 f["id"] for f in current_profile["facts"] if f["status"] == "confirmed"
             }:
                 raise ValueError("经历状态在分析期间发生改变，请重试")
@@ -1639,9 +2004,11 @@ class JobService:
                 **current["match"],
                 "reasons": result.reasons,
                 "gaps": list(dict.fromkeys(current["match"]["gaps"] + result.gaps)),
-                "factIds": result.factIds,
+                "factIds": [] if use_library else result.factIds,
                 "method": "model",
             }
+            if use_library:
+                current["match"]["sources"] = sources
             await put(s, "job", current)
             event(s, "model", "match.analyzed", "已生成岗位解释；硬筛选条件与分数保留规则结果")
             return current
@@ -1669,6 +2036,10 @@ class JobService:
             if len(modes) != 1:
                 raise ValueError("演示岗位与真实岗位不能混合操作")
             mode = jobs[0]["mode"]
+            if mode == "live" and any(j["platform"] == "liepin" for j in jobs):
+                if any(j["platform"] != "liepin" for j in jobs):
+                    raise ValueError("不同平台的岗位请分别发送招呼")
+                return await self._contact_liepin(s, jobs, task_id)
             if mode == "live" and any(
                 j["status"] in {"new", "shortlisted"}
                 and j["match"]["eligible"]
@@ -1710,6 +2081,8 @@ class JobService:
                 if not reason:
                     if task and (task["status"] == "canceled" or task["stage"] == "paused"):
                         reason, message = "task_stopped", "所属任务已暂停或取消，本次未发送"
+                    elif task and (task.get("searchPlan") or {}).get("listOnly"):
+                        reason, message = "ineligible", "这个任务仅初筛了列表，完整 JD 未核实"
                     elif mismatch or not job["match"]["eligible"]:
                         reason = "ineligible"
                         message = (
@@ -1814,6 +2187,7 @@ class JobService:
                 "id": batch_id,
                 "taskId": task_id or jobs[0]["taskIds"][-1],
                 "mode": mode,
+                "platform": "boss",
                 "accountKey": await boss_account_key(s) if mode == "live" else "",
                 "source": "request",
                 "createdAt": now(),
@@ -1827,6 +2201,103 @@ class JobService:
                 "simulated": mode == "demo",
                 "batch": contact_batches.public(batch),
             }
+
+    async def contact_liepin(self, job_id: str) -> dict[str, Any]:
+        async with self.db.transaction() as s:
+            job = await require(s, "job", job_id)
+            if job["platform"] != "liepin" or job["mode"] != "live":
+                raise ValueError("一键发送仅适用于真实猎聘岗位")
+            return await self._contact_liepin(s, [job], strict=True)
+
+    async def _contact_liepin(
+        self,
+        s: AsyncSession,
+        jobs: list[dict[str, Any]],
+        task_id: str | None = None,
+        *,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        profile = await require(s, "meta", "profile")
+        prior_ids = {
+            cmd.get("jobId")
+            for cmd in await command_items(s, types=("greet",))
+            if cmd["status"] in {"queued", "leased", "completed", "uncertain"}
+        }
+        batch_id = uid("contact")
+        accepted, skipped, receipts = [], [], []
+        for job in jobs:
+            context_id = task_id or job["taskIds"][-1]
+            task = await get(s, "task", context_id)
+            mismatch = occupation_mismatch(
+                job, job_criteria(task, job).roles if task else Criteria().roles
+            )
+            reason, message = "", ""
+            if job["id"] in prior_ids or job["status"] not in {"new", "shortlisted"}:
+                reason, message = (
+                    "already_processed",
+                    "此岗位已有招呼发送或待核实记录，避免重复发送",
+                )
+            elif job.get("archived"):
+                reason, message = "archived", "岗位已归档，不再发送"
+            elif task and (
+                task.get("conversationDeletedAt")
+                or task["status"] == "canceled"
+                or task["stage"] == "paused"
+            ):
+                reason, message = "task_stopped", "所属任务已暂停、取消或删除，本次未发送"
+            elif len(job["description"].strip()) < 80 or (
+                task and search_plan(task).get("listOnly")
+            ):
+                reason, message = "missing_detail", "请先读取完整 JD，再发送招呼"
+            elif mismatch or not job["match"].get("eligible"):
+                reason, message = "ineligible", mismatch or "此岗位尚未通过匹配条件，不能发送招呼"
+            elif not greeting_ready(job):
+                reason, message = "missing_greeting", "请先生成或保存招呼内容"
+            elif not model_draft_current(job, profile):
+                reason, message = (
+                    "stale_greeting",
+                    "招呼所依据的 JD、经历或报告已改变，请重新生成招呼",
+                )
+            receipt = contact_batches.receipt(job)
+            receipts.append(receipt)
+            if reason:
+                if strict:
+                    raise ValueError(message)
+                receipt.update(reasonCode=reason, message=message)
+                skipped.append(job["id"])
+                continue
+            command = await self.command(
+                s,
+                "greet",
+                context_id,
+                {
+                    "source": "liepin",
+                    "url": job["url"],
+                    "title": job["title"],
+                    "company": job["company"],
+                    "text": job["greeting"],
+                },
+                job["id"],
+            )
+            command["contactBatchId"] = batch_id
+            job["status"] = "queued"
+            receipt.update(contact_batches.receipt(job, command))
+            await self.save_command(s, command)
+            await put(s, "job", job)
+            accepted.append(job["id"])
+            event(s, context_id, "contact.queued", job["company"] + " · " + job["title"])
+        batch = {
+            "id": batch_id,
+            "taskId": task_id or jobs[0]["taskIds"][-1],
+            "mode": "live",
+            "platform": "liepin",
+            "source": "request",
+            "createdAt": now(),
+            "items": receipts,
+        }
+        contact_batches.summarize(batch)
+        await put(s, "contact_batch", batch)
+        return {"accepted": accepted, "skipped": skipped, "simulated": False, "batch": batch}
 
     async def ingest_thread(
         self, s: AsyncSession, job: dict[str, Any], messages: list[dict[str, Any]]
@@ -1919,22 +2390,29 @@ class JobService:
             if job.get("archived"):
                 raise ConversationNotFound("岗位所属对话已删除，请重新搜索岗位")
             profile = await require(s, "meta", "profile")
-            sync_report_facts(profile, self.config.reports_dir)
-            await put(s, "meta", profile)
             settings = await require(s, "meta", "settings")
+            documents = await items(s, "library_document")
+            use_library = bool(documents) or job["mode"] == "live"
             use_model = bool(settings.get("encryptedKey"))
-            if job["mode"] == "live" and not use_model:
-                raise ValueError("请先在设置中配置模型，再根据 JD 和项目报告生成简历")
+            if use_library and not use_model:
+                raise ValueError("请先在设置中配置模型，再根据 JD 和资料库生成简历")
             if use_model and len(job["description"].strip()) < 80:
                 raise ValueError("请先读取完整岗位 JD，再生成简历")
-            template = ResumeTemplate.load(self.config.reports_dir)
-            identity_hash = fingerprint({k: v for k, v in profile.items() if k != "facts"})
+            materials = generation_materials(documents, profile, job) if use_library else []
+            if use_library and not materials:
+                raise ValueError("请先在资料库导入简历或项目资料，再生成简历")
+            template = None if use_library else ResumeTemplate.load(self.config.reports_dir)
+            version = TEMPLATE_VERSION if template else LIBRARY_TEMPLATE_VERSION
+            template_name = BASE_NAME if template else "资料库"
+            identity_hash = fingerprint(
+                {k: v for k, v in profile.items() if k not in {"facts", "libraryRevision"}}
+            )
             input_hash = fingerprint(
                 [
-                    TEMPLATE_VERSION,
+                    version,
                     job_context(job),
-                    identity_hash,
-                    template.sources,
+                    identity_hash if template else profile.get("libraryRevision"),
+                    template.sources if template else materials,
                     [settings["baseUrl"], settings["model"]] if use_model else "rules",
                 ]
             )
@@ -1964,42 +2442,54 @@ class JobService:
                 "hash": "",
                 "inputHash": input_hash,
                 "state": "rendering",
-                "generation": {"templateVersion": TEMPLATE_VERSION, "templateName": BASE_NAME},
+                "generation": {"templateVersion": version, "templateName": template_name},
             }
             await put(s, "resume", resume)
             event(
                 s,
                 job["taskIds"][-1],
                 "resume.generating",
-                "正在按14号底稿与 JD 选择项目，保留原稿正文",
+                "正在结合岗位 JD 和资料生成简历",
             )
         # Model and PDF work must not hold the database's write lock.
         try:
-            selection = (
-                await self.provider.select_resume_projects(
-                    settings, job, template.markdown, template.additions
+            generation = {
+                "method": "model" if use_model else "rules",
+                "templateVersion": version,
+                "templateName": template_name,
+                "model": settings["model"] if use_model else None,
+                "generatedAt": now(),
+                "jdHash": fingerprint(job_context(job)),
+            }
+            if template:
+                selection = (
+                    await self.provider.select_resume_projects(
+                        settings, job, template.markdown, template.additions
+                    )
+                    if use_model
+                    else rule_selection(job)
                 )
-                if use_model
-                else rule_selection(job)
-            )
-            selection.validate_jd(job)
-            content = template.compose(selection)
+                selection.validate_jd(job)
+                content = template.compose(selection)
+                generation.update(sources=template.sources, selection=selection.model_dump())
+            else:
+                draft = await self.provider.resume_from_library(settings, job, materials)
+                content = draft.markdown.strip() + "\n"
+                generation.update(
+                    libraryRevision=profile.get("libraryRevision"),
+                    sources=[
+                        {k: row[k] for k in ("id", "source", "section", "hash")}
+                        for row in materials
+                        if row["id"] in draft.sourceIds
+                    ],
+                )
             html = resume_html(content)
             resume.update(
                 content=content,
                 html=html,
                 hash=content_hash(content),
                 identityHash=identity_hash,
-                generation={
-                    "method": "model" if use_model else "rules",
-                    "templateVersion": TEMPLATE_VERSION,
-                    "templateName": BASE_NAME,
-                    "model": settings["model"] if use_model else None,
-                    "generatedAt": now(),
-                    "jdHash": fingerprint(job_context(job)),
-                    "sources": template.sources,
-                    "selection": selection.model_dump(),
-                },
+                generation=generation,
             )
         except Exception:
             async with self.db.transaction() as s:
@@ -2022,18 +2512,13 @@ class JobService:
         async with self.db.transaction() as s:
             current = await require(s, "job", id)
             current_profile = await require(s, "meta", "profile")
-            sync_report_facts(current_profile, self.config.reports_dir)
-            if (
-                current.get("archived")
-                or job_context(current) != job_context(job)
-                or fingerprint({k: v for k, v in current_profile.items() if k != "facts"})
-                != identity_hash
-                or not resume_generation_current(current, current_profile, resume)
+            if current.get("archived") or not resume_generation_current(
+                current, current_profile, resume
             ):
                 resume.update(
                     state="failed",
                     pdfPath=None,
-                    error="岗位、个人资料或简历底稿在生成期间已改变，请重新生成简历",
+                    error="岗位或简历资料在生成期间已改变，请重新生成简历",
                 )
             await put(s, "resume", resume)
             if resume["state"] == "ready" and current["status"] in {"contacted", "replied"}:
@@ -2048,27 +2533,29 @@ class JobService:
             job = await require(s, "job", resume["jobId"])
             if job.get("archived"):
                 raise ConversationNotFound("岗位所属对话已删除，不能投递原简历")
+            if job["mode"] == "live" and job["platform"] == "liepin":
+                raise ValueError("请下载岗位简历后，在猎聘职位页面投递")
             if resume["state"] != "ready" or not resume["pdfPath"]:
                 raise ValueError("PDF 尚未生成成功")
             if job["status"] == "submitted":
                 raise ValueError("该岗位已投递")
             if not resume_template_current(resume):
-                raise ValueError("这是旧版简历，请按14号底稿重新生成后投递")
+                raise ValueError("这是旧版简历，请重新生成后投递")
             if any(
                 c["jobId"] == job["id"]
                 and c["type"] == "resume"
                 and c["status"] in {"queued", "leased", "uncertain"}
-                for c in await items(s, "command")
+                for c in await command_items(
+                    s, types=("resume",), statuses=("queued", "leased", "uncertain")
+                )
             ):
                 raise ValueError("该岗位已有附件待执行或待核实")
             profile = await require(s, "meta", "profile")
-            sync_report_facts(profile, self.config.reports_dir)
             allowed = {f["id"] for f in profile["facts"] if f["status"] == "confirmed"}
             if set(resume["factIds"]) - allowed:
                 raise ValueError("简历引用的经历状态已改变，请重新生成")
-            if job["mode"] == "live" and (
-                resume.get("generation", {}).get("method") != "model"
-                or not resume_generation_current(job, profile, resume)
+            if not resume_generation_current(job, profile, resume) or (
+                job["mode"] == "live" and resume.get("generation", {}).get("method") != "model"
             ):
                 raise ValueError("简历与当前 JD、个人资料或底稿不一致，请重新生成")
             if job["mode"] == "demo":
@@ -2078,7 +2565,7 @@ class JobService:
             self.require_boss_sending()
             has_contact = any(
                 c.get("jobId") == job["id"] and c["type"] == "greet" and c["status"] == "completed"
-                for c in await items(s, "command")
+                for c in await command_items(s, types=("greet",), statuses=("completed",))
             )
             if not has_contact and not await get(s, "thread", "thread_" + job["id"]):
                 raise ValueError("请先建立并核实聊天会话")
@@ -2105,6 +2592,16 @@ class JobService:
             fact = next((f for f in profile["facts"] if f["id"] == id), None)
             if not fact:
                 raise ValueError("经历不存在")
+            if (
+                status == "confirmed"
+                and fact.get("libraryDocumentId")
+                and not library_source_current(fact)
+            ):
+                raise ValueError("资料原文已变化，请重新导入并选取经历依据")
+            if fact.get("libraryDocumentId") and (status == "excluded") != (
+                fact["status"] == "excluded"
+            ):
+                profile["libraryRevision"] = uid("library")
             fact["status"] = status
             await put(s, "meta", profile)
             for job in await items(s, "job"):
@@ -2117,7 +2614,10 @@ class JobService:
             return profile
 
     async def maintain(self) -> None:
+        from app.domain.scheduling import dispatch_due
+
         async with self.db.transaction() as s:
+            await dispatch_due(self, s)
             await self.recover(s)
             await self.expire_contact_limit(s)
             day = today()
@@ -2126,15 +2626,14 @@ class JobService:
                 self._quota_date = day
 
     async def recover(self, s: AsyncSession, restart: bool = False) -> None:
-        for cmd in await items(s, "command"):
-            if cmd["status"] != "leased":
-                continue
+        for cmd in await command_items(s, statuses=("leased",)):
             if not restart and datetime.fromisoformat(cmd["leasedAt"]) + timedelta(
                 seconds=240
             ) > datetime.fromisoformat(now()):
                 continue
             cmd["status"] = "uncertain" if cmd["type"] in WRITES else "queued"
-            await self.record_pacing(s, cmd["type"], finished=True)
+            if cmd.get("args", {}).get("source") != "liepin":
+                await self.record_pacing(s, cmd["type"], finished=True)
             cmd["result"] = {
                 "message": "执行器中断，发送结果需要人工核实"
                 if cmd["type"] in WRITES
@@ -2152,7 +2651,7 @@ class JobService:
             event(s, cmd["taskId"], "command." + cmd["status"], cmd["result"]["message"])
         await self.reconcile_tasks(s)
 
-    async def next_command(self) -> dict[str, Any] | None:
+    async def next_command(self, *, prepare_search_plan: bool = True) -> dict[str, Any] | None:
         async with self.db.transaction() as s:
             await self.recover(s)
             if self.access_guard:
@@ -2161,11 +2660,22 @@ class JobService:
                 return None
             if boss_pacing.remaining(self._boss_pacing, now()):
                 return None
-            commands = await items(s, "command")
+            commands = [
+                command
+                for command in await command_items(s, statuses=("queued", "leased"))
+                if command.get("args", {}).get("source") != "liepin"
+            ]
             if any(c["status"] == "leased" for c in commands):
                 return None
+            recovering_tasks = {
+                c["taskId"]
+                for c in commands
+                if c["type"] == "detail" and c["args"].get("recoveredListing")
+            }
             for cmd in sorted(commands, key=lambda c: c["createdAt"]):
                 if cmd["status"] != "queued":
+                    continue
+                if cmd["type"] == "search" and cmd["taskId"] in recovering_tasks:
                     continue
                 task = await get(s, "task", cmd["taskId"])
                 if task and (task["status"] == "canceled" or task["stage"] == "paused"):
@@ -2219,7 +2729,7 @@ class JobService:
                             "code": "DRAFT_CHANGED",
                             "message": "招呼依据已变化，已撤销旧稿发送"
                             if cmd["type"] == "greet"
-                            else "简历底稿或 JD 已变化，请按14号底稿重新生成后投递",
+                            else "简历资料或 JD 已变化，请重新生成后投递",
                         }
                         await self.save_command(s, cmd)
                         await self.release(s, cmd)
@@ -2270,15 +2780,31 @@ class JobService:
                                     status="reserved",
                                 )
                             )
+                read_plan = None
                 if task and task.get("searchPlan") and cmd["type"] == "search":
-                    cmd["args"].update(await self.search.read_plan(s, task, cmd))
-                cmd.update(status="leased", leasedAt=now())
+                    # These execution inputs are derived again at each lease.
+                    # Older commands carried a copy of the entire exclusion list.
+                    cmd["args"].pop("excludeIds", None)
+                    cmd["args"].pop("cursor", None)
+                    if prepare_search_plan:
+                        read_plan = await self.search.read_plan(s, task, cmd)
+                cmd.update(status="leased", leasedAt=now(), attemptId=uid("attempt"))
+                cmd.pop("traceStep", None)
+                cmd.pop("lastReadProgress", None)
+                trace(
+                    s,
+                    cmd["taskId"],
+                    "command.started",
+                    {"type": cmd["type"], "args": cmd["args"]},
+                    command_id=cmd["id"],
+                    attempt_id=cmd["attemptId"],
+                )
                 await self.record_pacing(s, cmd["type"], finished=False)
                 await self.save_command(s, cmd)
                 if task and cmd["type"] in {"search", "detail"}:
                     await self.advance(s, task)
                 event(s, cmd["taskId"], "command.leased", cmd["type"] + " 开始执行")
-                return cmd
+                return {**cmd, "args": {**cmd["args"], **read_plan}} if read_plan else cmd
             return None
 
     async def command_result(self, id: str, result: dict[str, Any]) -> list[str]:
@@ -2287,18 +2813,29 @@ class JobService:
             cmd = await require(s, "command", id)
             if cmd["status"] != "leased":
                 return []  # Idempotent; stale results can't overwrite a resolved action.
-            await self.record_pacing(s, cmd["type"], finished=True)
+            trace(
+                s,
+                cmd["taskId"],
+                "command.result",
+                {"type": cmd["type"], "result": result},
+                command_id=id,
+                attempt_id=cmd.get("attemptId"),
+            )
+            is_boss = cmd.get("args", {}).get("source") != "liepin"
+            if is_boss:
+                await self.record_pacing(s, cmd["type"], finished=True)
             cmd["status"] = (
                 "completed" if result["ok"] else "uncertain" if result["uncertain"] else "failed"
             )
-            cmd["result"] = {k: v for k, v in result.items() if k != "data"}
+            cmd["result"] = {k: v for k, v in result.items() if k not in {"data", "observedData"}}
             await self.save_command(s, cmd)
-            if not result["ok"] and result.get("code") in STOP_CODES:
+            if is_boss and not result["ok"] and result.get("code") in STOP_CODES:
                 await self.record_access_guard(
                     s, result["code"], result.get("message", ""), result.get("meta")
                 )
             if (
-                not result["ok"]
+                is_boss
+                and not result["ok"]
                 and result.get("code") == "BOSS_CONTACT_LIMIT"
                 and (result.get("meta") or {}).get("day", today()) == today()
             ):
@@ -2309,6 +2846,7 @@ class JobService:
             job = await get(s, "job", cmd["jobId"]) if cmd.get("jobId") else None
             if result["ok"] and cmd["type"] in {"search", "detail"} and task:
                 task.pop("readResumeAttempts", None)
+                task.pop("readError", None)
                 await put(s, "task", task)
             if cmd["type"] in WRITES:
                 q = await s.scalar(select(Quota).where(Quota.command_id == id))
@@ -2333,7 +2871,13 @@ class JobService:
                     await put(s, "job", job)
             elif result["ok"] and cmd["type"] == "search" and task and task.get("searchPlan"):
                 rows = result.get("data") or []
-                invalid = await self.search.ingest(s, task, cmd, rows)
+                invalid = await self.search.ingest(
+                    s,
+                    task,
+                    cmd,
+                    rows,
+                    observation_rows=result.get("observedData") or rows,
+                )
                 if rows and invalid == len(rows):
                     cmd.update(
                         status="failed",
@@ -2373,7 +2917,7 @@ class JobService:
                         and c["taskId"] == task["id"]
                         and c["type"] == "detail"
                         and c["status"] in {"queued", "leased", "completed"}
-                        for c in await items(s, "command")
+                        for c in await command_items(s, task_id=task["id"], types=("detail",))
                     ):
                         await self.command(s, "detail", task["id"], {"url": j["url"]}, j["id"])
             elif result["ok"] and cmd["type"] == "detail" and task and job:
@@ -2476,7 +3020,9 @@ class JobService:
             cmd = await require(s, "command", id)
             if cmd["status"] != "uncertain":
                 raise ValueError("此操作不需要核实")
-            if cmd.get("accountKey") != (await boss_account_key(s) or ""):
+            if cmd.get("args", {}).get("source") != "liepin" and cmd.get("accountKey") != (
+                await boss_account_key(s) or ""
+            ):
                 raise ValueError("此记录属于其他 BOSS 账号，请切回发送时的账号后核实")
             cmd["status"] = "completed" if sent else "failed"
             cmd["result"] = {
@@ -2525,10 +3071,7 @@ class JobService:
             # scan every minute while the page remains unavailable.
             if auto and previous and previous["status"] in {"failed", "canceled"}:
                 return {"queued": False, "message": "上次检查未完成，请在 HR 回复页面重新检查"}
-            if any(
-                c["type"] == "messages" and c["status"] in {"queued", "leased"}
-                for c in await items(s, "command")
-            ):
+            if await command_items(s, types=("messages",), statuses=("queued", "leased")):
                 return {"queued": False, "message": "消息读取已排队"}
             jobs = [
                 j
@@ -2561,14 +3104,27 @@ class JobService:
         fresh = load_profile(self.config.reports_dir)
         async with self.db.transaction() as s:
             old = await require(s, "meta", "profile")
+            if "libraryRevision" in old:
+                fresh["libraryRevision"] = old["libraryRevision"]
             previous = {f["id"]: f for f in old["facts"]}
+            # Use the same per-project confirmation rules as startup/generation.
+            # Adding a report to the ownership manifest must not revoke every
+            # unchanged project's confirmation because the manifest hash changed.
+            sync_report_facts(old, self.config.reports_dir)
+            fresh["facts"] = (
+                [f for f in fresh["facts"] if not f.get("reportFile")]
+                + [f for f in old["facts"] if f.get("reportFile")]
+                + [f for f in old["facts"] if f.get("libraryDocumentId")]
+            )
             for fact in fresh["facts"]:
+                if fact.get("reportFile") or fact.get("libraryDocumentId"):
+                    continue
                 prior = previous.get(fact["id"])
                 if prior:
                     unchanged = all(prior.get(k) == fact.get(k) for k in ("hash", "ownershipHash"))
                     fact["status"] = prior["status"] if unchanged else "review"
                 else:
-                    fact["status"] = "confirmed" if fact.get("reportFile") else "review"
+                    fact["status"] = "review"
             await put(s, "meta", fresh)
             for job in await items(s, "job"):
                 task = await get(s, "task", job["taskIds"][-1]) if job["taskIds"] else None
@@ -2592,9 +3148,9 @@ class JobService:
             await self.release(s, cmd)
             event(s, cmd["taskId"], "command.canceled", "已撤销排队中的 " + cmd["type"])
 
-    async def commands(self) -> list[dict[str, Any]]:
+    async def commands(self, *, writes_only: bool = False) -> list[dict[str, Any]]:
         async with self.db.read() as s:
             return [
                 {**c, "args": {k: v for k, v in c["args"].items() if k != "base64"}}
-                for c in await items(s, "command")
+                for c in await command_items(s, types=tuple(WRITES) if writes_only else None)
             ]

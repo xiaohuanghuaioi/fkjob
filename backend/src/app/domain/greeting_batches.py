@@ -95,6 +95,7 @@ class GreetingBatches:
             elif (
                 not force
                 and meta.get("method") == "model"
+                and (job["mode"] == "demo" or "libraryRevision" in meta)
                 and model_draft_current(job, profile)
             ):
                 reason = "已有当前版本的模型招呼"

@@ -1,21 +1,24 @@
+import shutil
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
-from app.domain.greetings import REPORTS, fingerprint, job_context
+from app.domain.greetings import fingerprint, job_context
 from app.infra.db import now, put, require
 from app.main import create_app
 
 
 @pytest.fixture
-def greeting_client(tmp_path):
+def greeting_client(tmp_path, sample_reports):
     with TestClient(create_app(Settings(data_dir=tmp_path / "data"))) as client:
         client.post("/api/tasks", json={"prompt": "上海22-30K前端", "mode": "demo"})
         jobs = client.app.state.container.jobs
         jobs.config.reports_dir = tmp_path / "reports"
         reports = jobs.config.reports_dir / "projects"
         reports.mkdir(parents=True)
-        path = reports / REPORTS["fact_pdfapp_backend"][0]
+        shutil.copy2(sample_reports / "fact-reports.json", reports.parent)
+        path = reports / "build.md"
         path.write_text(
             "# PDF2App\n本人负责构建后端，团队成果不能算个人成果。\n"
             "## 构建任务\nPython Celery Redis 处理异步构建、阶段日志与失败续跑。"
@@ -54,7 +57,7 @@ def test_greeting_uses_full_jd_and_report_evidence_and_persists(greeting_client,
         assert "个人职责以 facts 为准" in system
         assert "禁止无论什么 JD 都拼一段前端加一段后端" in system
         assert settings["temperature"] == 0.5
-        assert {f["id"] for f in data["facts"]} == {"fact_pdfapp_backend", "fact_game_pipeline"}
+        assert {f["id"] for f in data["facts"]} == {"fact_pdfapp_backend"}
         assert "Celery" in str(data["reports"])
         assert "别人的经历" not in str(data)
         return output(data)
@@ -71,11 +74,7 @@ def test_greeting_uses_full_jd_and_report_evidence_and_persists(greeting_client,
     client.post("/api/profile/facts", json={"id": "fact_rag", "status": "excluded"})
     assert saved_job(client, job["id"])["greeting"] == updated["greeting"]
     # Changed source blocks using a stale model draft, even for demo contact.
-    path = (
-        client.app.state.container.jobs.config.reports_dir
-        / "projects"
-        / REPORTS["fact_pdfapp_backend"][0]
-    )
+    path = client.app.state.container.jobs.config.reports_dir / "projects" / "build.md"
     path.write_text(path.read_text() + "\n报告修改")
     response = client.post("/api/contact", json={"jobIds": [job["id"]]})
     assert response.status_code == 400 and "重新生成" in response.json()["error"]
@@ -104,7 +103,7 @@ def test_failed_generation_preserves_saved_draft(greeting_client, monkeypatch, f
         elif failure == "fact_changed":
             await service.update_fact("fact_pdfapp_backend", "excluded")
         elif failure == "report_changed":
-            path = service.config.reports_dir / "projects" / REPORTS["fact_pdfapp_backend"][0]
+            path = service.config.reports_dir / "projects" / "build.md"
             path.write_text("new version")
         else:
             raise ValueError("模型不可用")
@@ -127,7 +126,6 @@ def test_greeting_requires_model_full_jd_and_confirmed_report(greeting_client, m
 
     monkeypatch.setattr(client.app.state.container.jobs.provider, "call", unexpected)
     client.post("/api/profile/facts", json={"id": "fact_pdfapp_backend", "status": "excluded"})
-    client.post("/api/profile/facts", json={"id": "fact_game_pipeline", "status": "excluded"})
     response = client.post(f"/api/jobs/{job['id']}/greeting")
     assert response.status_code == 400 and "项目报告" in response.json()["error"]
     client.post("/api/settings", json={"apiKey": ""})

@@ -57,6 +57,8 @@ def build_resume(
 
 
 async def render_pdf(html: str, path: Path, chrome: str) -> None:
+    if not chrome:
+        raise ValueError("请先安装 Google Chrome，再生成 PDF")
     async with async_playwright() as p:
         browser = await p.chromium.launch(executable_path=chrome, headless=True)
         try:

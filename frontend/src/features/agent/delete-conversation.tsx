@@ -1,4 +1,5 @@
 import { LoaderCircle } from 'lucide-react';
+
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -8,7 +9,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import type { Conversation } from '../../../shared/types';
+
+import type { Conversation } from '@shared/types';
 
 export function DeleteConversationDialog({
   conversation,
@@ -41,9 +43,9 @@ export function DeleteConversationDialog({
             取消
           </Button>
           <Button variant="destructive" disabled={pending} onClick={onDelete}>
-            {pending && (
+            {pending ? (
               <LoaderCircle data-icon="inline-start" className="animate-spin" />
-            )}
+            ) : null}
             {pending ? '正在删除…' : '删除'}
           </Button>
         </DialogFooter>

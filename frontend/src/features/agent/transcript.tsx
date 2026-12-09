@@ -1,9 +1,11 @@
 import { useState } from 'react';
+
 import {
   Check,
   ChevronDown,
   ChevronRight,
   CircleAlert,
+  Clock,
   Download,
   FileText,
   LoaderCircle,
@@ -12,8 +14,17 @@ import {
   Send,
   Sparkles,
 } from 'lucide-react';
-import { Message, MessageContent } from '@/components/ui/message';
+
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Bubble, BubbleContent } from '@/components/ui/bubble';
+import { Button } from '@/components/ui/button';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible';
+import { Message, MessageContent } from '@/components/ui/message';
 import {
   MessageScroller,
   MessageScrollerViewport,
@@ -31,24 +42,20 @@ import {
   TraceLine,
   TraceTitle,
 } from '@/components/ui/trace';
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@/components/ui/collapsible';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { contactable, greetingReady, labels, time } from '@/lib/api';
+
 import type {
   Dashboard,
   GreetingBatch,
   Job,
   MessageInput,
+  SearchBatchTelemetry,
   Task,
   Transcript,
-} from '../../../shared/types';
-import type { Act } from './use-agent';
+} from '@shared/types';
+
 import { ContactProgress } from './contact-progress';
+import type { Act } from './use-agent';
 
 export function AgentTranscript({
   transcript,
@@ -126,32 +133,37 @@ export function AgentTranscript({
                           <span className="assistant-glyph">f</span>
                           <span>FKJOB</span>
                         </div>
-                        <div className="assistant-answer">
+                        <div
+                          className="assistant-answer"
+                          aria-busy={answer?.status === 'in_progress'}
+                        >
                           {answer &&
-                            ['sending', 'queued', 'in_progress'].includes(
-                              answer.status || '',
-                            ) && (
-                              <p
-                                className="flex items-center gap-2 text-muted-foreground"
-                                role="status"
-                              >
-                                <LoaderCircle
-                                  className="size-4 animate-spin"
-                                  aria-hidden="true"
-                                />
-                                {answer.status === 'sending'
-                                  ? '正在提交…'
-                                  : answer.status === 'queued'
-                                    ? '等待处理…'
+                          ['sending', 'queued', 'in_progress'].includes(
+                            answer.status || '',
+                          ) ? (
+                            <p
+                              className="flex items-center gap-2 text-muted-foreground"
+                              role="status"
+                            >
+                              <LoaderCircle
+                                className="size-4 animate-spin"
+                                aria-hidden="true"
+                              />
+                              {answer.status === 'sending'
+                                ? '正在提交…'
+                                : answer.status === 'queued'
+                                  ? '等待处理…'
+                                  : answer.text
+                                    ? '正在回复…'
                                     : '正在处理…'}
-                              </p>
-                            )}
+                            </p>
+                          ) : null}
                           {answer?.text.split('\n\n').map((paragraph, index) => (
                             <p key={index} className="whitespace-pre-line">
                               {paragraph}
                             </p>
                           ))}
-                          {answer?.status === 'failed' && (
+                          {answer?.status === 'failed' ? (
                             <Button
                               size="sm"
                               variant="outline"
@@ -163,9 +175,9 @@ export function AgentTranscript({
                             >
                               重试
                             </Button>
-                          )}
+                          ) : null}
                         </div>
-                        {continuedTask && (
+                        {continuedTask ? (
                           <SearchTaskDetails
                             task={continuedTask}
                             data={data}
@@ -175,13 +187,13 @@ export function AgentTranscript({
                             onResume={onResume}
                             onConnectBoss={onConnectBoss}
                           />
-                        )}
+                        ) : null}
                       </MessageContent>
                     </Message>
                   </MessageScrollerItem>
                 );
               }
-              const task = turn.task;
+              const { task } = turn;
               const user = transcript.messages.find(
                 m =>
                   m.role === 'user' &&
@@ -223,6 +235,7 @@ export function AgentTranscript({
                           task={task}
                           data={data}
                           text={answer?.text}
+                          replying={answer?.status === 'in_progress'}
                           act={act}
                           pending={pending}
                           onJob={onJob}
@@ -252,7 +265,8 @@ export function latestTaskContinuations(transcript: Transcript): Map<string, str
     if (message.role !== 'assistant' || !message.turnId) continue;
     const taskId =
       message.taskId || message.toolResults?.find(result => result.task?.id)?.task?.id;
-    if (taskId && tasks.has(taskId)) continuations.set(taskId, message.turnId);
+    if (taskId && message.runId !== taskId && tasks.has(taskId))
+      continuations.set(taskId, message.turnId);
   }
   return continuations;
 }
@@ -261,6 +275,7 @@ function SearchTaskDetails({
   task,
   data,
   text,
+  replying = false,
   act,
   pending,
   onJob,
@@ -270,6 +285,7 @@ function SearchTaskDetails({
   task: Task;
   data: Dashboard;
   text?: string;
+  replying?: boolean;
   act: Act;
   pending: boolean;
   onJob: (id: string) => void;
@@ -279,35 +295,73 @@ function SearchTaskDetails({
   return (
     <>
       <RunActivity task={task} data={data} />
-      <div className="assistant-answer">
-        <p>{text || task.message}</p>
+      <div className="assistant-answer" aria-busy={replying}>
+        {replying ? <p role="status">正在回复…</p> : null}
+        <p className="whitespace-pre-line">{task.message}</p>
+        {text && text !== task.message ? (
+          replying ? (
+            <p className="whitespace-pre-line">{text}</p>
+          ) : (
+            <Collapsible>
+              <CollapsibleTrigger render={<Button variant="ghost" size="sm" />}>
+                查看创建任务时的说明
+              </CollapsibleTrigger>
+              <CollapsibleContent>
+                <p className="whitespace-pre-line">{text}</p>
+              </CollapsibleContent>
+            </Collapsible>
+          )
+        ) : null}
         {task.searchPlan ? (
           <SearchPlanSummary task={task} />
         ) : (
           <p className="criteria-line">
             {task.criteria.city} · {task.criteria.roles.join(' / ')} ·{' '}
-            {task.criteria.salaryMin}–{task.criteria.salaryMax}K · 最多{' '}
-            {task.criteria.budget} 位
+            {task.criteria.salaryMin}–{task.criteria.salaryMax}K
+            {` · 目标 ${task.criteria.budget} 个岗位`}
             {task.criteria.excludes.length
               ? ' · 排除' + task.criteria.excludes.join('、')
               : ''}
           </p>
         )}
-        {task.status === 'required_action' && (
+        {task.stage === 'scheduled' ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={pending}
+            onClick={() => void act('/tasks/' + task.id + '/cancel', {})}
+          >
+            取消定时搜索
+          </Button>
+        ) : null}
+        {task.status === 'required_action' &&
+        task.stage !== 'scheduled' &&
+        task.searchReview?.status !== 'pending' ? (
           <div className="inline-actions">
-            {task.mode === 'live' && (
+            {task.source === 'liepin' ? (
               <Button
                 size="sm"
                 variant="outline"
                 disabled={pending}
-                onClick={
-                  task.stage === 'connect'
-                    ? onConnectBoss
-                    : () => void act('/connectors/boss/connect')
-                }
+                onClick={() => void act('/connectors/liepin/connect')}
               >
-                {task.stage === 'connect' ? '连接 BOSS 插件' : '打开 BOSS 窗口'}
+                打开猎聘窗口
               </Button>
+            ) : (
+              task.mode === 'live' && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={pending}
+                  onClick={
+                    task.stage === 'connect'
+                      ? onConnectBoss
+                      : () => void act('/connectors/boss/connect')
+                  }
+                >
+                  {task.stage === 'connect' ? '连接 BOSS 插件' : '打开 BOSS 窗口'}
+                </Button>
+              )
             )}
             <Button
               size="sm"
@@ -315,6 +369,7 @@ function SearchTaskDetails({
               disabled={
                 pending ||
                 (task.mode === 'live' &&
+                  task.source !== 'liepin' &&
                   (!data.bridge.connected || data.bridge.ready === false))
               }
               onClick={() => void act('/tasks/' + task.id + '/resume', {})}
@@ -323,10 +378,22 @@ function SearchTaskDetails({
               继续任务
             </Button>
           </div>
-        )}
-        {task.canContinueSearch && (
+        ) : null}
+        {task.canContinueSearch ? (
           <div className="inline-actions">
-            {task.mode === 'live' && !data.bridge.connected && (
+            {task.source === 'liepin' ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={pending}
+                onClick={() => void act('/connectors/liepin/connect')}
+              >
+                打开猎聘窗口
+              </Button>
+            ) : null}
+            {task.mode === 'live' &&
+            task.source !== 'liepin' &&
+            !data.bridge.connected ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -335,13 +402,14 @@ function SearchTaskDetails({
               >
                 打开 BOSS 窗口
               </Button>
-            )}
+            ) : null}
             <Button
               size="sm"
               variant="outline"
               disabled={
                 pending ||
                 (task.mode === 'live' &&
+                  task.source !== 'liepin' &&
                   (!data.bridge.connected || data.bridge.ready === false))
               }
               onClick={() => void act('/tasks/' + task.id + '/resume', {})}
@@ -350,11 +418,19 @@ function SearchTaskDetails({
               继续搜索
             </Button>
           </div>
-        )}
-        {task.error && <p className="error-text">{task.error}</p>}
+        ) : null}
+        {task.error ? <p className="error-text">{task.error}</p> : null}
       </div>
+      <SearchOutcome task={task} />
       <JobResults
-        jobs={data.jobs.filter(j => j.taskIds.includes(task.id))}
+        jobs={data.jobs.filter(
+          j =>
+            j.taskIds.includes(task.id) &&
+            !(
+              task.searchReview?.status === 'pending' &&
+              task.searchReview.candidates.some(row => row.id === j.id)
+            ),
+        )}
         task={task}
         act={act}
         pending={pending}
@@ -376,11 +452,92 @@ function SearchTaskDetails({
             act={act}
             contactLimited={!!data.contactLimit}
             pending={pending}
-            onRecheck={() => void act('/contact-batches/' + batch.id + '/recheck', {})}
+            onRecheck={
+              task.source === 'liepin'
+                ? undefined
+                : () => void act('/contact-batches/' + batch.id + '/recheck', {})
+            }
           />
         ))}
       <RunDeliveries task={task} data={data} onJob={onJob} onResume={onResume} />
     </>
+  );
+}
+
+function searchOutcome(task: Task) {
+  const target = task.searchPlan?.total ?? task.criteria.budget;
+  const listOnly = !!task.searchPlan?.listOnly;
+  const found =
+    task.searchProgress?.found ??
+    (listOnly ? task.counts.collected : task.counts.matched);
+  return (
+    task.searchSummary ?? {
+      target,
+      found,
+      remaining: Math.max(0, target - found),
+      pendingDetails: listOnly
+        ? 0
+        : Math.max(
+            0,
+            task.counts.collected -
+              task.counts.detailed -
+              (task.counts.unavailable ?? 0),
+          ),
+      listOnly,
+      targetReached:
+        target > 0 &&
+        found >= target &&
+        (listOnly ||
+          task.counts.detailed + (task.counts.unavailable ?? 0) >=
+            task.counts.collected),
+      exhausted: false,
+    }
+  );
+}
+
+function SearchOutcome({ task }: { task: Task }) {
+  const result = searchOutcome(task);
+  const running = ['queued', 'in_progress'].includes(task.status);
+  return (
+    <Alert aria-label="搜索进度与下一步">
+      <Search />
+      <AlertTitle>
+        {task.source === 'liepin' ? '猎聘' : 'BOSS'} ·{' '}
+        {result.targetReached
+          ? '已收齐目标岗位'
+          : running
+            ? '搜索进行中'
+            : task.status === 'canceled'
+              ? '搜索已取消'
+              : '目标尚未收齐'}
+      </AlertTitle>
+      <AlertDescription>
+        <p>
+          已收集 {task.counts.collected} · 完整 JD {task.counts.detailed} ·{' '}
+          {result.listOnly ? '列表初筛通过' : '符合条件'} {result.found}/{result.target}
+          {task.counts.unavailable ? ` · 已停止招聘 ${task.counts.unavailable}` : ''}
+          {result.remaining > 0 ? ` · 还差 ${result.remaining} 个` : ''}
+        </p>
+        <p>
+          {task.searchReview?.status === 'pending' && task.status !== 'canceled'
+            ? '请先在输入框上方确认新一批候选，确认前不会继续读取详情或搜索。'
+            : task.status === 'canceled'
+              ? '任务已取消。已收集的岗位仍可查看，需要继续找时请发起新搜索。'
+              : result.listOnly
+                ? '当前仅做列表初筛，需读取完整 JD 后才能生成并发送招呼。'
+                : result.targetReached
+                  ? '下一步：查看匹配岗位，生成或检查招呼，再点击发送招呼。'
+                  : result.exhausted && !result.pendingDetails
+                    ? '当前搜索词的可用结果已读完，可调整搜索条件发起新搜索。'
+                    : result.pendingDetails
+                      ? `还有 ${result.pendingDetails} 份 JD 待读取，${running ? '任务会继续处理。' : '可继续任务补全详情和搜索。'}`
+                      : running
+                        ? '任务会继续搜索，按符合条件的岗位数量计算进度。'
+                        : '可从原进度继续搜索；异常原因见上方任务状态。'}
+          找到岗位不代表已发送招呼。
+        </p>
+      </AlertDescription>
+    </Alert>
   );
 }
 
@@ -391,32 +548,103 @@ function SearchPlanSummary({ task }: { task: Task }) {
     <div className="criteria-line flex flex-col gap-1" aria-label="搜索计划">
       <p>
         {plan.city} · 共 {plan.total} 个岗位 ·{' '}
-        {plan.strategy === 'round_robin' ? '分组轮换收集' : '按分组顺序收集'}
+        {plan.strategy === 'round_robin' && plan.rotationRequested
+          ? '分组轮换收集'
+          : '按分组顺序收集'}
         {plan.excludeSeen ? ' · 排除历史岗位' : ' · 包含历史岗位'}
+        {plan.listOnly ? ' · 仅列表初筛，完整 JD 未核实' : ''}
       </p>
       {plan.groups.map(group => {
         const progress = task.searchProgress?.groups.find(item => item.id === group.id);
+        const batch = progress?.latestBatch;
         return (
-          <p key={group.id}>
-            {group.name} · {group.salaryMin}–{group.salaryMax}K · 优先 {group.count} 个
-            {progress ? ` · 已找到 ${progress.found} 个` : ''}
-            {progress?.pending ? ` · 待核实 ${progress.pending} 个` : ''}
-          </p>
+          <div key={group.id} className="flex flex-col gap-0.5">
+            <p>
+              {group.name} · {group.salaryMin}–{group.salaryMax}K · 优先 {group.count}{' '}
+              个
+              {progress
+                ? ` · ${plan.listOnly ? '初筛通过' : '已找到'} ${progress.found} 个`
+                : ''}
+              {progress?.pending ? ` · 待核实 ${progress.pending} 个` : ''}
+            </p>
+            {batch ? <SearchBatchStatus batch={batch} /> : null}
+          </div>
         );
       })}
-      {!!plan.excludes.length && <p>排除：{plan.excludes.join('、')}</p>}
+      {plan.excludes.length ? <p>排除：{plan.excludes.join('、')}</p> : null}
     </div>
+  );
+}
+
+function SearchBatchStatus({ batch }: { batch: SearchBatchTelemetry }) {
+  const before = batch.scrollTopBefore;
+  const after = batch.scrollTopAfter;
+  const movement =
+    before !== null && before !== undefined && after !== null && after !== undefined
+      ? `滚动 ${Math.round(before)}→${Math.round(after)}`
+      : null;
+  const observed = batch.uniqueObserved ?? batch.observed;
+  const added = batch.newCards ?? batch.candidates;
+  const evidence =
+    batch.endEvidence === 'bottom_retry_no_new'
+      ? '回滚再下滚后无新增，已判定本词无更多'
+      : batch.endEvidence === 'page_marker_or_empty'
+        ? '页面返回结束标记'
+        : batch.stopReason === 'loading_stalled'
+          ? '加载停滞，未确认到底'
+          : batch.stopReason === 'load_limit'
+            ? '达到本批滚动上限'
+            : batch.stopReason === 'target_reached'
+              ? '已达到本批目标'
+              : null;
+  const retry = batch.bottomRetry?.attempted
+    ? batch.bottomRetry.loadedNew
+      ? '回滚重试后有新增'
+      : '已回滚重试'
+    : null;
+  const details = [
+    batch.query ? `词：${batch.query}` : null,
+    movement,
+    observed !== null && observed !== undefined ? `观察 ${observed}` : null,
+    added !== null && added !== undefined ? `新增 ${added}` : null,
+    batch.duplicates !== null && batch.duplicates !== undefined
+      ? `重复 ${batch.duplicates}`
+      : null,
+    batch.repeatedScans !== null && batch.repeatedScans !== undefined
+      ? `同卡反复扫描 ${batch.repeatedScans} 次`
+      : null,
+    batch.loadActions !== null &&
+    batch.loadActions !== undefined &&
+    batch.successfulLoads !== null &&
+    batch.successfulLoads !== undefined
+      ? `加载 ${batch.successfulLoads}/${batch.loadActions} 次成功`
+      : null,
+    batch.failedLoads !== null && batch.failedLoads !== undefined
+      ? `加载失败 ${batch.failedLoads}`
+      : null,
+    retry,
+  ].filter(Boolean);
+  if (!details.length && !evidence) return null;
+  return (
+    <p className="text-xs text-muted-foreground" aria-label="最近搜索批次诊断">
+      最近批次：{details.join(' · ')}
+      {evidence ? ` · ${evidence}` : ''}
+    </p>
   );
 }
 
 function RunActivity({ task, data }: { task: Task; data: Dashboard }) {
   const running = ['queued', 'in_progress'].includes(task.status);
   const events = data.events.filter(e => e.runId === task.id);
-  const Icon = running
-    ? LoaderCircle
-    : ['failed', 'required_action'].includes(task.status)
-      ? CircleAlert
-      : Check;
+  const Icon =
+    task.stage === 'scheduled'
+      ? Clock
+      : running
+        ? LoaderCircle
+        : ['failed', 'required_action'].includes(task.status) ||
+            (task.status === 'completed' && !searchOutcome(task).targetReached)
+          ? CircleAlert
+          : Check;
   return (
     <Trace>
       <TraceCollapsible>
@@ -430,11 +658,15 @@ function RunActivity({ task, data }: { task: Task; data: Dashboard }) {
               <Icon className={running ? 'animate-spin' : undefined} />
             </TraceIcon>
             <TraceTitle>
-              {running
-                ? task.message
-                : task.status === 'completed'
-                  ? '已完成需求解析与岗位筛选'
-                  : labels[task.status]}
+              {task.stage === 'scheduled'
+                ? '等待定时启动'
+                : running
+                  ? task.message
+                  : task.status === 'completed'
+                    ? searchOutcome(task).targetReached
+                      ? '已收齐目标岗位'
+                      : '本轮搜索已结束，目标尚未收齐'
+                    : labels[task.status]}
             </TraceTitle>
           </TraceLine>
         </TraceCollapsibleTrigger>
@@ -456,6 +688,13 @@ function RunActivity({ task, data }: { task: Task; data: Dashboard }) {
             {task.counts.collected} · 完整 JD {task.counts.detailed} · 匹配{' '}
             {task.counts.matched}
           </p>
+          <a
+            className="text-xs text-muted-foreground underline underline-offset-4"
+            href={`/api/tasks/${encodeURIComponent(task.id)}/diagnostics/export`}
+            download
+          >
+            下载完整执行日志
+          </a>
         </TraceCollapsibleContent>
       </TraceCollapsible>
     </Trace>
@@ -483,9 +722,17 @@ function JobResults({
 }) {
   const [expanded, setExpanded] = useState(false);
   if (!jobs.length) return null;
-  const candidates = jobs.filter(contactable).slice(0, task.criteria.budget);
+  const listOnly = task.searchPlan?.listOnly;
+  const candidates = listOnly
+    ? []
+    : jobs.filter(contactable).slice(0, task.criteria.budget);
   const activeBatch = !!batch && ['queued', 'in_progress'].includes(batch.status);
-  const ready = candidates.filter(greetingReady);
+  const ready = candidates.filter(
+    j => (j.mode === 'demo' || j.description.trim().length >= 80) && greetingReady(j),
+  );
+  const canSend = !listOnly;
+  const limited = task.source !== 'liepin' && contactLimited;
+  const stopped = task.status === 'canceled' || task.stage === 'paused';
   const row = (j: Job, i: number) => (
     <button
       className="job-result"
@@ -498,6 +745,7 @@ function JobResults({
         <span className="job-result-title">{j.title}</span>
         <span className="job-result-meta">
           {j.company} · {j.city}
+          {j.platform === 'liepin' ? ' · 猎聘' : ''}
           {j.recruiter ? ' · ' + j.recruiter : ''}
         </span>
       </span>
@@ -513,9 +761,15 @@ function JobResults({
             'uncertain',
           ].includes(j.status)
             ? labels[j.status]
-            : j.match.eligible
-              ? `匹配 ${j.match.score}`
-              : '待核实'}
+            : listOnly
+              ? '列表初筛'
+              : j.match.eligible
+                ? `匹配 ${j.match.score}`
+                : j.detailStatus === 'unavailable'
+                  ? '已停止招聘'
+                  : j.description.trim().length < 80
+                    ? '待补全 JD'
+                    : '不符合条件'}
         </span>
       </span>
       <ChevronRight aria-hidden="true" />
@@ -528,7 +782,7 @@ function JobResults({
         <span>{jobs.length} 个岗位</span>
       </div>
       {jobs.slice(0, 5).map(row)}
-      {jobs.length > 5 && (
+      {jobs.length > 5 ? (
         <Collapsible open={expanded} onOpenChange={setExpanded}>
           <CollapsibleContent>
             {jobs.slice(5).map((j, i) => row(j, i + 5))}
@@ -540,39 +794,47 @@ function JobResults({
             {expanded ? '收起岗位列表' : `查看其余 ${jobs.length - 5} 个岗位`}
           </CollapsibleTrigger>
         </Collapsible>
-      )}
+      ) : null}
       <div className="results-actions">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={pending || activeBatch || !candidates.length || !hasApiKey}
-          onClick={() =>
-            void act(
-              '/greetings/batches',
-              { taskId: task.id, force: !!batch },
-              '整批招呼已开始生成',
-            )
-          }
-        >
-          <Sparkles data-icon="inline-start" />
-          {activeBatch ? '整批招呼生成中' : batch ? '重新生成整批招呼' : '整批生成招呼'}
-          {candidates.length ? `（${candidates.length}）` : ''}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={pending || activeBatch || !ready.length || contactLimited}
-          onClick={() =>
-            void act('/contact', {
-              jobIds: ready.map(j => j.id),
-              taskId: task.id,
-            })
-          }
-        >
-          <Send data-icon="inline-start" />
-          {contactLimited ? '今日沟通已达上限' : '联系匹配招聘方'}
-          {ready.length ? `（${ready.length}）` : ''}
-        </Button>
+        {!listOnly ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={pending || activeBatch || !candidates.length || !hasApiKey}
+            onClick={() =>
+              void act(
+                '/greetings/batches',
+                { taskId: task.id, force: !!batch },
+                '整批招呼已开始生成',
+              )
+            }
+          >
+            <Sparkles data-icon="inline-start" />
+            {activeBatch
+              ? '整批招呼生成中'
+              : batch
+                ? '重新生成整批招呼'
+                : '整批生成招呼'}
+            {candidates.length ? `（${candidates.length}）` : ''}
+          </Button>
+        ) : null}
+        {canSend ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={pending || activeBatch || !ready.length || limited || stopped}
+            onClick={() =>
+              void act('/contact', {
+                jobIds: ready.map(j => j.id),
+                taskId: task.id,
+              })
+            }
+          >
+            <Send data-icon="inline-start" />
+            {limited ? '今日沟通已达上限' : '发送招呼'}
+            {ready.length ? `（${ready.length}）` : ''}
+          </Button>
+        ) : null}
         <Button
           size="sm"
           variant="ghost"
@@ -583,7 +845,19 @@ function JobResults({
           导出名单
         </Button>
       </div>
-      {batch && (
+      {!listOnly ? (
+        <p className="muted-note">
+          尚未联系的匹配岗位 {candidates.length} 个 · 招呼已就绪 {ready.length} 个。
+          {activeBatch
+            ? '正在生成招呼，完成后可发送。'
+            : ready.length
+              ? '可先查看文案，再点击发送招呼；发送进度会按本批次显示。'
+              : candidates.length
+                ? '下一步：生成招呼，或打开岗位手动编辑招呼。'
+                : '继续搜索并核实完整 JD 后，符合条件的岗位才可发送招呼。'}
+        </p>
+      ) : null}
+      {batch ? (
         <div>
           <p className="muted-note" role="status" aria-live="polite">
             {activeBatch
@@ -597,13 +871,13 @@ function JobResults({
             {' · '}已生成 {batch.counts.completed} · 保留 {batch.counts.skipped} · 失败{' '}
             {batch.counts.failed}
           </p>
-          {activeBatch && (
+          {activeBatch ? (
             <p className="muted-note">
               每个岗位分别结合 JD 和项目报告，刷新或关闭页面后仍会继续。
             </p>
-          )}
+          ) : null}
           <div className="inline-actions">
-            {activeBatch && (
+            {activeBatch ? (
               <Button
                 variant="ghost"
                 size="sm"
@@ -618,8 +892,8 @@ function JobResults({
               >
                 停止生成
               </Button>
-            )}
-            {!activeBatch && batch.counts.failed > 0 && (
+            ) : null}
+            {!activeBatch && batch.counts.failed > 0 ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -634,9 +908,9 @@ function JobResults({
               >
                 重试失败项（{batch.counts.failed}）
               </Button>
-            )}
+            ) : null}
           </div>
-          {batch.counts.failed > 0 && (
+          {batch.counts.failed > 0 ? (
             <details className="muted-note">
               <summary>查看生成失败的岗位</summary>
               {batch.items
@@ -647,9 +921,9 @@ function JobResults({
                   </p>
                 ))}
             </details>
-          )}
+          ) : null}
         </div>
-      )}
+      ) : null}
     </section>
   );
 }

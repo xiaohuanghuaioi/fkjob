@@ -1,31 +1,38 @@
 """Conversational routing and read-only tools for the job-search agent."""
 
 import asyncio
+import json
 import logging
+import time
 from collections import Counter
 from contextlib import suppress
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.chat_tools import SPECS
 from app.domain import contact_batches
+from app.domain.contact_status import contact_reply_error
 from app.domain.schemas import Input, MessageInput, TaskInput
-from app.infra.db import Quota, boss_account_key, get, items, now, put, require
+from app.domain.search_status import resumable_search, search_reply_error
+from app.infra.db import Quota, boss_account_key, command_items, get, items, now, put, require
 
 if TYPE_CHECKING:
     from app.domain.service import JobService
 
 
 class ChatDecision(Input):
-    action: Literal["search", "resume_task", "read_status", "reply"]
+    action: Literal["search", "switch_search", "resume_task", "read_status", "reply", "tools"]
     sections: list[Literal["applications", "contact_batches", "tasks", "capabilities"]] = Field(
         default_factory=list, max_length=4
     )
     period: Literal["all", "today"] = "all"
     scope: Literal["account", "conversation", "task"] = "account"
-    text: str = Field(default="", max_length=2000)
+    text: str = Field(default="", max_length=16000)
+    tool_message: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def valid_action(self) -> "ChatDecision":
@@ -34,15 +41,6 @@ class ChatDecision(Input):
         if self.action == "reply" and not self.text.strip():
             raise ValueError("回复内容不能为空")
         return self
-
-
-CAPABILITIES = (
-    "这是一个求职 Agent。搜索使用 LangGraph：模型选择搜索词和批次，"
-    "后端读取 BOSS 岗位与 JD、按条件筛选并保存进度，再把结果交给模型决定下一步。"
-    "聊天入口也会识别搜索、统计查询和普通问答；投递数量与任务进度由本地记录查询，"
-    "不由模型猜测。招呼和简历可结合 JD 与已确认项目经历生成，"
-    "联系招聘方与简历投递通过页面中的操作按钮发起。"
-)
 
 
 class AgentChat:
@@ -67,12 +65,26 @@ class AgentChat:
             )
             if conversation["mode"] != value.mode:
                 raise ValueError("演示与真实求职使用独立会话")
+            connector = value.connector or conversation.get("connector")
+            if not connector:
+                previous = sorted(
+                    (
+                        task
+                        for task in await items(session, "task")
+                        if task.get("conversationId", task["id"]) == cid
+                        and task["mode"] == value.mode
+                    ),
+                    key=lambda task: task["createdAt"],
+                )
+                connector = (previous[-1].get("source") if previous else None) or "boss"
+            conversation["connector"] = connector
             conversation["updatedAt"] = at
             await put(session, "conversation", conversation)
             turn = {
                 "id": tid,
                 "conversationId": cid,
                 "input": value.model_dump(),
+                "connector": connector,
                 "status": "queued",
                 "createdAt": at,
             }
@@ -179,7 +191,11 @@ class AgentChat:
         value = TaskInput.model_validate(
             {
                 k: v
-                for k, v in {**turn["input"], "conversationId": turn["conversationId"]}.items()
+                for k, v in {
+                    **turn["input"],
+                    "connector": turn.get("connector", turn["input"].get("connector")),
+                    "conversationId": turn["conversationId"],
+                }.items()
                 if k != "requestId"
             }
         )
@@ -203,30 +219,34 @@ class AgentChat:
             )
 
     async def _route(self, value: TaskInput, tid: str) -> dict[str, Any]:
+        assert value.conversationId is not None
+        conversation_id = value.conversationId
         history = await self.service.conversation(value.conversationId or "")
         settings = await self.service.settings(True)
         if not settings.get("encryptedKey"):
             raise ValueError("请先在设置中配置模型 API Key，再发送消息")
         turn_at = next(m["at"] for m in history["messages"] if m.get("turnId") == tid)
-        latest_task = next(
+        previous_task = next(
             (task for task in reversed(history["tasks"]) if task["mode"] == value.mode), None
         )
-        resumable = next(
-            (
-                task
-                for task in reversed(history["tasks"])
-                if task["mode"] == value.mode
-                and (
-                    task["status"] in {"required_action", "queued", "in_progress"}
-                    or task.get("canContinueSearch")
-                )
-            ),
-            None,
+        connector = (
+            value.connector
+            or history.get("connector")
+            or (previous_task.get("source") if previous_task else None)
+            or "boss"
         )
+        value = value.model_copy(update={"connector": connector})
+        platform_tasks = [
+            task
+            for task in history["tasks"]
+            if task["mode"] == value.mode and task.get("source", "boss") == connector
+        ]
+        latest_task = platform_tasks[-1] if platform_tasks else None
+        resumable = resumable_search(platform_tasks)
         async with self.service.db.read() as session:
             account = await boss_account_key(session)
-            commands = await items(session, "command")
-            task_ids = {t["id"] for t in history["tasks"]}
+            commands = await command_items(session, types=("greet",))
+            task_ids = {t["id"] for t in platform_tasks}
             batches = [
                 b
                 for b in await items(session, "contact_batch")
@@ -239,88 +259,316 @@ class AgentChat:
                 )
             ]
             latest_batch = max(batches, key=lambda b: b["createdAt"]) if batches else None
-        decision = await self.service.provider.route_message(
-            settings,
-            value.prompt,
-            {
-                "allowedActions": ["search", "read_status", "reply"]
-                + (["resume_task"] if resumable else []),
-                "resumableSearchId": resumable["id"] if resumable else None,
-                "latestContactBatch": (
-                    {k: latest_batch[k] for k in ("createdAt", "counts", "status")}
-                    if latest_batch
-                    else None
-                ),
-                "messages": [
-                    {"role": m["role"], "text": m["text"][:2000]}
-                    for m in history["messages"]
-                    if m.get("turnId") != tid and m.get("text") and m["at"] <= turn_at
-                ][-10:],
-                "latestSearch": (
-                    {
-                        k: latest_task.get(k)
-                        for k in (
-                            "id",
-                            "prompt",
-                            "searchPlan",
-                            "criteria",
-                            "status",
-                            "stage",
-                            "message",
-                            "searchProgress",
-                            "canContinueSearch",
-                        )
-                    }
-                    if latest_task
-                    else None
-                ),
-            },
+        context: dict[str, Any] = {
+            "connector": connector,
+            "allowedActions": ["search", "read_status", "reply"]
+            + (["resume_task"] if resumable else [])
+            + (["switch_search"] if connector == "boss" and resumable else []),
+            "resumableSearchId": resumable["id"] if resumable else None,
+            "latestContactBatch": (
+                {k: latest_batch[k] for k in ("createdAt", "counts", "status")}
+                if latest_batch
+                else None
+            ),
+            "messages": [
+                {"role": m["role"], "text": m["text"][:2000]}
+                for m in history["messages"]
+                if m.get("turnId") != tid and m.get("text") and m["at"] <= turn_at
+            ][-10:],
+            "latestSearch": (
+                {
+                    k: latest_task.get(k)
+                    for k in (
+                        "id",
+                        "prompt",
+                        "searchPlan",
+                        "criteria",
+                        "status",
+                        "stage",
+                        "message",
+                        "searchProgress",
+                        "canContinueSearch",
+                    )
+                }
+                if latest_task
+                else None
+            ),
+        }
+        async with self.service.db.read() as session:
+            turn = await require(session, "chat_turn", tid)
+            tool_history = list(turn.get("toolHistory", []))
+            tool_results = list(turn.get("toolResults", []))
+        operation_done = any(
+            r["tool"] in {"search_jobs", "schedule_search", "switch_search", "resume_task"}
+            and r.get("ok")
+            for r in tool_results
         )
-        if decision.action == "search":
-            if any(t["status"] in {"queued", "in_progress"} for t in history["tasks"]):
-                return await self.save_reply(
-                    tid,
-                    "当前对话的搜索仍在执行。可以继续询问进度；如需修改条件，请先停止当前任务。",
+        task_result = next(
+            (
+                {
+                    "kind": "search",
+                    "id": r["task"]["id"],
+                    "conversationId": value.conversationId,
+                    "task": r["task"],
+                }
+                for r in reversed(tool_results)
+                if r["tool"] in {"search_jobs", "schedule_search", "switch_search"} and r.get("ok")
+            ),
+            None,
+        )
+        task_id = next(
+            (r["task"]["id"] for r in reversed(tool_results) if r.get("ok") and r.get("task")),
+            None,
+        )
+        reply_rejections = 0
+        for _ in range(8):
+            # Refresh authoritative search state as well as contact totals. A previous
+            # assistant message is never proof that a search exists or was resumed.
+            fresh_history = await self.service.conversation(conversation_id)
+            platform_tasks = [
+                task
+                for task in fresh_history["tasks"]
+                if task["mode"] == value.mode and task.get("source", "boss") == connector
+            ]
+            latest_task = platform_tasks[-1] if platform_tasks else None
+            resumable = resumable_search(platform_tasks)
+            context["latestSearch"] = latest_task
+            context["currentTime"] = {"at": now(), "timezone": "Asia/Shanghai"}
+            context["resumableSearchId"] = resumable["id"] if resumable else None
+            context["toolHistory"] = tool_history
+            if operation_done:
+                context["allowedActions"] = ["read_status", "reply"]
+            else:
+                context["allowedActions"] = ["search", "read_status", "reply"] + (
+                    ["resume_task"] + (["switch_search"] if connector == "boss" else [])
+                    if resumable
+                    else []
                 )
-            task = await self.service.create_task(value, chat_turn=tid)
-            return {
-                "kind": "search",
-                "id": task["id"],
-                "conversationId": task["conversationId"],
-                "task": task,
-            }
-        if decision.action == "resume_task":
-            if not resumable:
-                return await self.save_reply(tid, "当前对话没有可继续的搜索任务。")
-            task = await self.service.resume_task(resumable["id"])
-            return await self.save_reply(
-                tid,
-                self.search_status_reply(task),
-                task_id=task["id"],
-                tool_results=[{"tool": "resume_task", "taskId": task["id"]}],
-            )
-        if decision.action == "read_status":
-            text, results = await self.read_status(decision, value)
-            return await self.save_reply(tid, text, tool_results=results)
-        return await self.save_reply(tid, decision.text)
+            # Refresh on every model step, including retries and short follow-ups
+            # such as "还是78个吗".  This reads local records, never the BOSS page.
+            # Do not infer whether a live query is needed from user keywords.
+            if connector == "boss" and value.mode == "live":
+                error, records = await self.read_status(
+                    ChatDecision(
+                        action="read_status",
+                        sections=["applications", "contact_batches"],
+                        period="today",
+                        scope="account",
+                    ),
+                    value,
+                )
+                context["currentContactStatus"] = {
+                    "asOf": now(),
+                    "timezone": "Asia/Shanghai",
+                    "records": records,
+                    "unavailable": error,
+                }
+                async with self.service.db.transaction() as session:
+                    turn = await require(session, "chat_turn", tid)
+                    turn["contactStatusSnapshot"] = context["currentContactStatus"]
+                    await put(session, "chat_turn", turn)
+            last_publish = 0.0
 
-    @staticmethod
-    def search_status_reply(task: dict[str, Any]) -> str:
-        status = {
-            "queued": "搜索已排队，等待执行",
-            "in_progress": "搜索正在执行",
-            "required_action": "搜索仍处于暂停状态",
-            "failed": "搜索执行失败",
-            "completed": "搜索已结束",
-            "canceled": "搜索已取消",
-        }.get(task["status"], "搜索状态已更新")
-        progress = task.get("searchProgress") or {}
-        found = progress.get("found", task.get("counts", {}).get("collected", 0))
-        target = progress.get("target", (task.get("searchPlan") or {}).get("total"))
-        if target is None:
-            target = task.get("criteria", {}).get("budget")
-        count = f"已找到 {found}/{target} 个岗位" if target else f"已收集 {found} 个岗位"
-        return f"{status}，{count}。\n\n{task['message']}"
+            async def publish(text: str) -> None:
+                nonlocal last_publish
+                if contact_reply_error(
+                    text, context.get("currentContactStatus"), tool_results
+                ) or search_reply_error(text, context.get("latestSearch"), tool_results):
+                    return
+                # First text is immediate; coalesce very fast model chunks to
+                # at most 20 persisted UI updates per second.
+                clock = time.monotonic()
+                if text and clock - last_publish < 0.05:
+                    return
+                await self.stream_reply(tid, text)
+                last_publish = clock if text else 0.0
+
+            decision = await self.service.provider.route_message(
+                settings, value.prompt, deepcopy(context), on_text=publish
+            )
+            if decision.action == "reply":
+                search_feedback = search_reply_error(decision.text, latest_task, tool_results)
+                feedback = search_feedback or contact_reply_error(
+                    decision.text, context.get("currentContactStatus"), tool_results
+                )
+                if feedback:
+                    await publish("")
+                    reply_rejections += 1
+                    if reply_rejections >= 2:
+                        raise ValueError(
+                            "回复没有真实搜索执行记录支持，已拦截虚假执行结果，请重试"
+                            if search_feedback
+                            else "统计回复与本轮发送记录不一致，已拦截错误数字，请重试"
+                        )
+                    context[
+                        "searchStatusFeedback" if search_feedback else "contactStatusFeedback"
+                    ] = feedback
+                    context["requireTool"] = bool(search_feedback)
+                    continue
+                result = await self.save_reply(
+                    tid, decision.text, tool_results=tool_results, task_id=task_id
+                )
+                if task_result:
+                    async with self.service.db.transaction() as session:
+                        turn = await require(session, "chat_turn", tid)
+                        turn["result"] = task_result
+                        await put(session, "chat_turn", turn)
+                    return task_result
+                return result
+            if decision.action != "tools":
+                raise ValueError("模型必须返回回复或原生工具调用")
+            await publish("")
+            context["requireTool"] = False
+            message = decision.tool_message
+            tool_history.append(message)
+            for call in message["tool_calls"]:
+                name = call["function"]["name"]
+                try:
+                    async with self.service.db.read() as session:
+                        await self.service._conversation(session, conversation_id)
+                    arguments = json.loads(call["function"]["arguments"])
+                    if name not in SPECS:
+                        raise ValueError("未知工具")
+                    args = SPECS[name][1].model_validate(arguments).model_dump()
+                    if name in {"search_jobs", "schedule_search", "switch_search", "resume_task"}:
+                        action = "search" if name in {"search_jobs", "schedule_search"} else name
+                        if operation_done or action not in context["allowedActions"]:
+                            raise ValueError(
+                                "该操作当前不可执行；请查询进度或按用户的新要求选择其他工具"
+                            )
+                        output = await self.execute_search_tool(
+                            name, value, tid, resumable, platform_tasks, args
+                        )
+                        if output.get("ok"):
+                            operation_done = True
+                            task_id = output["task"]["id"]
+                            if name != "resume_task":
+                                task_result = {
+                                    "kind": "search",
+                                    "id": task_id,
+                                    "conversationId": value.conversationId,
+                                    "task": output["task"],
+                                }
+                    else:
+                        output = await self.read_tool(name, args, value, connector)
+                except ValueError as exc:
+                    output = {"ok": False, "error": str(exc)}
+                receipt = {"tool": name, **output}
+                tool_results.append(receipt)
+                tool_history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps(output, ensure_ascii=False),
+                    }
+                )
+            async with self.service.db.transaction() as session:
+                turn = await require(session, "chat_turn", tid)
+                turn.update(toolHistory=tool_history, toolResults=tool_results)
+                await put(session, "chat_turn", turn)
+                answer = await get(session, "message", "assistant_" + tid)
+                if answer:
+                    answer["toolResults"] = tool_results
+                    await put(session, "message", answer)
+        raise ValueError("本轮已达到 8 轮工具调用上限，已保留查询和操作记录，请缩小问题后重试")
+
+    async def stream_reply(self, tid: str, text: str) -> None:
+        """Persist a cumulative snapshot for the existing resumable SSE channel."""
+        async with self.service.db.transaction() as session:
+            answer = await get(session, "message", "assistant_" + tid)
+            if not answer:
+                raise ValueError("对话已删除，停止生成回复")
+            if answer.get("status") != "in_progress":
+                raise ValueError("消息已停止，停止生成回复")
+            answer["text"] = text
+            await put(session, "message", answer)
+
+    async def execute_search_tool(
+        self,
+        name: str,
+        value: TaskInput,
+        tid: str,
+        resumable: dict[str, Any] | None,
+        platform_tasks: list[dict[str, Any]],
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if name == "schedule_search":
+            value = value.model_copy(update={"scheduledAt": (arguments or {})["startAt"]})
+        if name == "resume_task":
+            if not resumable:
+                raise ValueError("当前对话没有可继续的搜索任务")
+            task = await self.service.resume_task(resumable["id"])
+        else:
+            switching = name == "switch_search"
+            # A search and its user-message linkage commit together. Retrying a
+            # failed model reply must never create a second search for this turn.
+            async with self.service.db.read() as session:
+                user = await require(session, "message", "user_" + tid)
+                existing_task = (
+                    await get(session, "task", user["runId"]) if user.get("runId") else None
+                )
+            if existing_task:
+                task = existing_task
+            else:
+                if (
+                    name != "schedule_search"
+                    and not switching
+                    and any(t["status"] in {"queued", "in_progress"} for t in platform_tasks)
+                ):
+                    return {"ok": False, "message": "当前对话的搜索仍在执行，请先查询进度"}
+                if switching and not resumable:
+                    raise ValueError("当前对话没有可切换的搜索")
+                task = await self.service.create_task(
+                    value,
+                    chat_turn=tid,
+                    source=value.connector or "boss",
+                    replace_search_id=resumable["id"] if switching and resumable else None,
+                )
+        return {"ok": True, "task": task}
+
+    async def read_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        value: TaskInput,
+        connector: str,
+    ) -> dict[str, Any]:
+        if name == "get_current_time":
+            at = now()
+            return {"ok": True, "date": at[:10], "at": at, "timezone": "Asia/Shanghai"}
+        if name == "get_capabilities":
+            from app.domain.connectors import search_capabilities
+
+            return {
+                "ok": True,
+                "capabilities": search_capabilities(connector),
+                "connection": {
+                    k: self.service.bridge_state().get(k)
+                    for k in ("connected", "ready", "armed", "message")
+                }
+                if connector == "boss"
+                else None,
+                "pacing": self.service.pacing_state() if connector == "boss" else None,
+                "sending": "需要在界面明确授权，聊天工具不会发送或重发",
+            }
+        if connector != "boss" and name in {"get_application_status", "get_contact_batch"}:
+            return {
+                "ok": False,
+                "error": "当前选中猎聘，本工具仅提供 BOSS 发送统计，不能当作猎聘结果",
+            }
+        section_by_tool: dict[
+            str, Literal["applications", "tasks", "contact_batches", "capabilities"]
+        ] = {
+            "get_application_status": "applications",
+            "get_task_status": "tasks",
+            "get_contact_batch": "contact_batches",
+        }
+        text, records = await self.read_status(
+            ChatDecision(action="read_status", sections=[section_by_tool[name]], **arguments), value
+        )
+        if not records:
+            return {"ok": False, "error": text}
+        return {"ok": True, **{k: v for k, v in records[0].items() if k != "tool"}}
 
     async def _reply(
         self,
@@ -338,8 +586,15 @@ class AgentChat:
             turn["status"] = "canceled"
         else:
             turn["status"] = "failed" if error else "completed"
+            if error and answer.get("text"):
+                text = answer["text"] + "\n\n" + text
             answer.update(
-                text=text, status=turn["status"], error=error, toolResults=tool_results or []
+                text=text,
+                status=turn["status"],
+                error=error,
+                toolResults=tool_results
+                if tool_results is not None
+                else turn.get("toolResults", []),
             )
             if task_id:
                 answer["taskId"] = task_id
@@ -375,10 +630,9 @@ class AgentChat:
         user["runId"] = task["id"]
         await put(session, "message", user)
         answer = await require(session, "message", "assistant_" + tid)
-        answer["status"] = "completed"
+        answer["runId"] = task["id"]
         await put(session, "message", answer)
         turn.update(
-            status="completed",
             result={
                 "kind": "search",
                 "id": task["id"],
@@ -391,10 +645,10 @@ class AgentChat:
     async def read_status(
         self, decision: ChatDecision, value: TaskInput
     ) -> tuple[str, list[dict[str, Any]]]:
-        text: list[str] = []
+        """Return facts to the model. The error string is used only when facts are unavailable."""
         results: list[dict[str, Any]] = []
+        errors: list[str] = []
         async with self.service.db.read() as session:
-            # One snapshot; deleting a conversation never erases actual send history.
             tasks = await items(session, "task")
             jobs = await items(session, "job")
             current = await boss_account_key(session)
@@ -402,6 +656,7 @@ class AgentChat:
                 t
                 for t in tasks
                 if t["mode"] == value.mode
+                and t.get("source", "boss") == (value.connector or "boss")
                 and not t.get("conversationDeletedAt")
                 and (
                     decision.scope == "account"
@@ -410,222 +665,165 @@ class AgentChat:
             ]
             if decision.scope == "task":
                 scoped_tasks = sorted(scoped_tasks, key=lambda t: t["createdAt"])[-1:]
-            conversation_tasks = {
-                t["id"] for t in tasks if t.get("conversationId", t["id"]) == value.conversationId
-            }
+            scoped_ids = {t["id"] for t in scoped_tasks}
             for section in dict.fromkeys(decision.sections):
                 if section == "capabilities":
-                    text.append(CAPABILITIES)
-                    results.append({"tool": "get_capabilities", "runtime": "langgraph"})
-                elif section == "tasks":
+                    from app.domain.connectors import search_capabilities
+
+                    results.append(
+                        {
+                            "tool": "get_capabilities",
+                            "capabilities": search_capabilities(value.connector or "boss"),
+                        }
+                    )
+                    continue
+                if section == "tasks":
                     recent = sorted(scoped_tasks, key=lambda t: t["createdAt"], reverse=True)[:3]
-                    lines = []
+                    facts = []
                     for task in recent:
                         related = [
                             j
                             for j in jobs
                             if task["id"] in j.get("taskIds", []) and not j.get("archived")
                         ]
-                        count = sum(bool(j.get("match", {}).get("eligible")) for j in related)
-                        status = {
-                            "queued": "排队中",
-                            "in_progress": "执行中",
-                            "required_action": "已暂停，等待处理",
-                            "completed": "已结束",
-                            "canceled": "已取消",
-                            "failed": "失败",
-                        }.get(task["status"], task["status"])
-                        detail = task.get("error") or task.get("message", "")
-                        if task["status"] == "completed":
-                            target = (task.get("searchPlan") or {}).get(
-                                "total", task.get("criteria", {}).get("budget")
-                            )
-                            # A later JD check or occupation repair can remove a
-                            # result. Never repeat a stale "30/30 found" claim.
-                            detail = f"目标 {target} 个。" if target else ""
-                        lines.append(
-                            f"“{task['prompt']}”：{status}，已收集 {len(related)} 个岗位，当前符合条件 {count} 个。{detail}"
+                        facts.append(
+                            {
+                                **{
+                                    k: task.get(k)
+                                    for k in (
+                                        "id",
+                                        "prompt",
+                                        "status",
+                                        "stage",
+                                        "error",
+                                        "createdAt",
+                                        "updatedAt",
+                                        "scheduledAt",
+                                        "scheduleTriggeredAt",
+                                        "searchPlan",
+                                        "criteria",
+                                    )
+                                },
+                                "collected": len(related),
+                                "eligible": sum(
+                                    bool(j.get("match", {}).get("eligible")) for j in related
+                                ),
+                                # Completed summaries can predate exclusions; use the counts above.
+                                "message": task.get("message")
+                                if task["status"] != "completed"
+                                else None,
+                            }
                         )
-                    text.append(
-                        "最近搜索任务：\n" + "\n".join(lines) if lines else "当前范围没有搜索任务。"
-                    )
                     results.append(
                         {
                             "tool": "get_task_status",
                             "taskIds": [t["id"] for t in recent],
+                            "tasks": facts,
                             "asOf": now(),
                         }
                     )
-                elif section == "contact_batches":
-                    commands = await items(session, "command")
-                    if value.mode == "live" and not current:
-                        text.append("尚未识别当前 BOSS 账号，无法归属这一批发送记录。")
-                        continue
-                    task_ids = {t["id"] for t in scoped_tasks}
+                    continue
+                if value.mode != "live":
+                    errors.append("当前是演示会话，演示数据不计入 BOSS 真实发送统计。")
+                    continue
+                if not current:
+                    errors.append(
+                        "尚未识别当前 BOSS 账号，请连接并登录后查询。无法归属账号的记录不会计入。"
+                    )
+                    continue
+                if decision.scope != "account" and not scoped_tasks:
+                    errors.append("当前对话还没有搜索任务，无法查询这一批的发送记录。")
+                    continue
+                if section == "contact_batches":
+                    commands = await command_items(session, types=("greet",))
                     batches = [
                         b
                         for b in await items(session, "contact_batch")
                         if b["mode"] == value.mode
-                        and (
-                            value.mode != "live"
-                            or contact_batches.account_key(b, commands) == current
-                        )
-                        and (decision.scope == "account" or b["taskId"] in task_ids)
+                        and contact_batches.account_key(b, commands) == current
+                        and (decision.scope == "account" or b["taskId"] in scoped_ids)
                         and (decision.period != "today" or b["createdAt"][:10] == now()[:10])
                     ]
                     if not batches:
-                        text.append("当前范围没有可归属的发送批次记录。")
+                        errors.append("当前范围没有可归属的发送批次记录。")
                         continue
                     batch = max(batches, key=lambda b: b["createdAt"])
-                    counts = batch["counts"]
                     rows = contact_batches.explain_skips(batch, jobs, commands)
-                    reasons = dict(Counter(row["reasonCode"] for row in rows))
-                    lines = [
-                        f"最近一批招呼（{batch['createdAt'][:19].replace('T', ' ')}）："
-                        f"共 {counts['total']} 个岗位，确认成功 {counts['completed']}、"
-                        f"失败 {counts['failed']}、待核实 {counts['uncertain']}、"
-                        f"排队 {counts['pending']}、执行中 {counts['active']}、"
-                        f"已停止 {counts['canceled']}、跳过 {counts['skipped']}。"
-                    ]
-                    if rows:
-                        lines.append("跳过表示本次没有为这个岗位发送新招呼。逐条原因：")
-                        lines.extend(
-                            f"- {row['company']} · {row['title']}：{row['message']}" for row in rows
-                        )
-                    if any(row.get("reasonSource") == "historical_records" for row in rows):
-                        lines.append(
-                            "这批历史回执未保存细分原因，以上标注依据关联的历史沟通记录补充；"
-                            "关联记录的当前结果不代表发送批次创建时的状态。"
-                        )
-                    if counts["failed"] or counts["uncertain"] or counts["canceled"]:
-                        lines.append("其他未成功记录：")
-                        lines.extend(
-                            f"- {row['company']} · {row['title']}："
-                            + (row.get("message") or row["status"])
-                            for row in batch["items"]
-                            if row["status"] in {"failed", "uncertain", "canceled"}
-                        )
-                    text.append("\n".join(lines))
                     results.append(
                         {
                             "tool": "get_contact_batch",
                             "batchId": batch["id"],
-                            "counts": counts,
-                            "skipReasons": reasons,
+                            "counts": batch["counts"],
+                            "status": batch.get("status"),
+                            "createdAt": batch["createdAt"],
+                            "updatedAt": batch.get("updatedAt"),
+                            "skipReasons": dict(Counter(row["reasonCode"] for row in rows)),
                             "skippedItems": rows,
+                            "unsuccessfulItems": [
+                                {
+                                    k: row.get(k)
+                                    for k in ("jobId", "company", "title", "status", "message")
+                                }
+                                for row in batch["items"]
+                                if row["status"] in {"failed", "uncertain", "canceled"}
+                            ],
                             "asOf": now(),
                         }
                     )
-                else:
-                    if value.mode != "live":
-                        text.append(
-                            "当前是演示会话，演示数据不计入 BOSS 真实投递统计。请在真实会话中查询。"
-                        )
+                    continue
+                job_map = {j["id"]: j for j in jobs}
+                task_map = {t["id"]: t for t in tasks}
+                quota_days = {
+                    q.command_id: q.day for q in (await session.scalars(select(Quota))).all()
+                }
+                commands = []
+                for cmd in await command_items(session, types=("greet", "resume")):
+                    source = job_map.get(cmd.get("jobId")) or task_map.get(cmd.get("taskId"))
+                    if (
+                        cmd.get("accountKey") != current
+                        or not source
+                        or source.get("mode") != "live"
+                    ):
                         continue
-                    if not current:
-                        text.append(
-                            "尚未识别当前 BOSS 账号。请连接并登录 BOSS 后查询，无法归属账号的历史记录不会计入。"
-                        )
+                    if decision.scope != "account" and cmd.get("taskId") not in scoped_ids:
                         continue
-                    if decision.scope != "account" and not scoped_tasks:
-                        text.append(
-                            "当前对话还没有搜索任务，无法查询这一批的发送记录。可以询问当前账号的总数。"
-                        )
+                    day = quota_days.get(cmd["id"], (cmd.get("leasedAt") or cmd["createdAt"])[:10])
+                    if decision.period == "today" and day != now()[:10]:
                         continue
-                    job_map = {j["id"]: j for j in jobs}
-                    task_map = {t["id"]: t for t in tasks}
-                    quota_days = {
-                        q.command_id: q.day for q in (await session.scalars(select(Quota))).all()
+                    commands.append(cmd)
+                stats = {
+                    kind: {
+                        status: sum(c["type"] == kind and c["status"] == status for c in commands)
+                        for status in (
+                            "completed",
+                            "uncertain",
+                            "failed",
+                            "queued",
+                            "leased",
+                            "canceled",
+                        )
                     }
-                    commands = []
-                    date = now()[:10]
-                    for command in await items(session, "command"):
-                        if (
-                            command["type"] not in {"greet", "resume"}
-                            or command.get("accountKey") != current
-                        ):
-                            continue
-                        source = job_map.get(command.get("jobId")) or task_map.get(
-                            command.get("taskId")
-                        )
-                        if not source or source.get("mode") != "live":
-                            continue
-                        if (
-                            decision.scope == "conversation"
-                            and command.get("taskId") not in conversation_tasks
-                        ):
-                            continue
-                        if decision.scope == "task" and command.get("taskId") not in {
-                            t["id"] for t in scoped_tasks
-                        }:
-                            continue
-                        day = quota_days.get(
-                            command["id"], (command.get("leasedAt") or command["createdAt"])[:10]
-                        )
-                        if decision.period == "today" and day != date:
-                            continue
-                        commands.append(command)
-                    stats = {
-                        kind: {
-                            status: sum(
-                                c["type"] == kind and c["status"] == status for c in commands
-                            )
-                            for status in (
-                                "completed",
-                                "uncertain",
-                                "failed",
-                                "queued",
-                                "leased",
-                                "canceled",
-                            )
-                        }
-                        for kind in ("greet", "resume")
+                    for kind in ("greet", "resume")
+                }
+                quota = await self.service.quota(session)
+                platform = quota.get("platform")
+                results.append(
+                    {
+                        "tool": "get_application_status",
+                        "period": decision.period,
+                        "scope": decision.scope,
+                        "asOf": now(),
+                        "timezone": "Asia/Shanghai",
+                        "counts": stats,
+                        "localQuota": {
+                            "day": now()[:10],
+                            **{k: quota.get(k) for k in ("confirmed", "limit", "uncertain")},
+                        },
+                        "source": "local_tool_records_only",
+                        "platformRemainingKnown": bool(
+                            platform and platform.get("remaining") is not None
+                        ),
+                        "platformQuota": platform,
                     }
-                    period = "今天" if decision.period == "today" else "本地全部历史"
-                    scope = {"account": "", "conversation": "、当前对话", "task": "、当前搜索任务"}[
-                        decision.scope
-                    ]
-                    as_of = now()
-                    lines = [
-                        f"当前 BOSS 账号（{period}{scope}，截至 {as_of[:19].replace('T', ' ')}）："
-                    ]
-                    for kind, label in (("greet", "招呼"), ("resume", "简历附件投递")):
-                        counts = stats[kind]
-                        lines.append(
-                            f"{label}：已确认成功 {counts['completed']} 条，结果待核实 {counts['uncertain']} 条，失败 {counts['failed']} 条，排队 {counts['queued']} 条，执行中 {counts['leased']} 条。"
-                        )
-                    lines.append(
-                        "招呼成功与简历附件投递分别统计；待核实不计为成功。以上仅包含本工具记录，BOSS 站内手动操作及其他账号不计入。"
-                    )
-                    quota = await self.service.quota(session)
-                    if decision.period == "today" and decision.scope == "account":
-                        lines.append(
-                            f"本工具今日已确认沟通 {quota['confirmed']}/{quota['limit']} 位，"
-                            f"距离确认目标还差 {max(0, quota['limit'] - quota['confirmed'])} 位。"
-                            "找到岗位不计为沟通成功；待核实可能已触发平台默认招呼，"
-                            "这个差额不是平台剩余额度。"
-                        )
-                    platform = quota.get("platform")
-                    if platform:
-                        lines.append(
-                            f"BOSS 站内今日计数（账号全局，上次读取 {platform['observedAt']}）："
-                            f"已沟通 {platform['used'] if platform['used'] is not None else '未知'} 位，"
-                            f"剩余 {platform['remaining'] if platform['remaining'] is not None else '未知'} 位。"
-                            "这是页面上次读取值，不是实时核实；与本工具发送记录分别统计。"
-                        )
-                    else:
-                        lines.append(
-                            "尚未读取到 BOSS 站内今日计数，无法根据本地记录确认平台剩余额度。"
-                        )
-                    text.append("\n".join(lines))
-                    results.append(
-                        {
-                            "tool": "get_application_status",
-                            "period": decision.period,
-                            "scope": decision.scope,
-                            "asOf": as_of,
-                            "counts": stats,
-                            "platformQuota": platform,
-                        }
-                    )
-        return "\n\n".join(text), results
+                )
+        return "；".join(errors), results

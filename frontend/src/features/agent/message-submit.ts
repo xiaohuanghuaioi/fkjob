@@ -1,11 +1,8 @@
 import type { QueryClient } from '@tanstack/react-query';
-import type {
-  AgentMessage,
-  Dashboard,
-  MessageInput,
-  Transcript,
-} from '../../../shared/types';
+
 import { api } from '@/lib/api';
+
+import type { AgentMessage, Dashboard, MessageInput, Transcript } from '@shared/types';
 
 export function messageIds(input: MessageInput) {
   return {
@@ -57,6 +54,7 @@ export async function submitMessage(
       tasks: [],
       messages: [],
     }),
+    ...(input.connector ? { connector: input.connector } : {}),
     messages: [
       ...(previous?.messages.filter(m => m.turnId !== turnId) || []),
       ...messages,

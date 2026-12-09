@@ -6,6 +6,7 @@ export const criteriaSchema = z.object({
   salaryMin: z.number().min(0).max(300).default(22),
   salaryMax: z.number().min(0).max(300).default(30),
   salaryPolicy: z.enum(['overlap', 'minimum']).default('overlap'),
+  companySizeMin: z.number().int().min(1).max(1_000_000).nullable().default(null),
   budget: z.number().int().min(1).max(150).default(150),
   excludes: z.array(z.string()).default([]),
   keywords: z.array(z.string()).default([]),
@@ -54,6 +55,8 @@ export interface Job {
   city: string;
   salaryText: string;
   description: string;
+  detailStatus?: 'unavailable';
+  detailMessage?: string;
   url: string;
   recruiter: string;
   recruiterId: string;
@@ -91,14 +94,18 @@ export interface Job {
 export interface Task {
   id: string;
   conversationId?: string;
+  source?: 'liepin';
   prompt: string;
   turnId?: string;
   mode: Mode;
   criteria: Criteria;
   searchPlan?: {
     city: string;
+    companySizeMin?: number | null;
     total: number;
     strategy: 'round_robin' | 'sequential';
+    rotationRequested?: boolean;
+    listOnly?: boolean;
     batchSize: number;
     excludeSeen: boolean;
     excludes: string[];
@@ -112,6 +119,7 @@ export interface Task {
       salaryMin: number;
       salaryMax: number;
       salaryPolicy: 'overlap' | 'minimum';
+      companySizeMin?: number | null;
     }[];
   };
   searchProgress?: {
@@ -125,20 +133,94 @@ export interface Task {
       pending: number;
       scanned: number;
       exhausted: boolean;
+      latestBatch?: SearchBatchTelemetry | null;
     }[];
   };
   status: RunStatus;
   canContinueSearch?: boolean;
+  searchSummary?: {
+    target: number;
+    found: number;
+    remaining: number;
+    pendingDetails: number;
+    listOnly: boolean;
+    targetReached: boolean;
+    exhausted: boolean;
+  };
   stage: string;
+  scheduledAt?: string;
+  scheduleTriggeredAt?: string;
   message: string;
   createdAt: string;
   updatedAt: string;
-  counts: { collected: number; detailed: number; matched: number };
+  counts: {
+    collected: number;
+    detailed: number;
+    matched: number;
+    unavailable?: number;
+  };
   parser: 'rules' | 'model';
+  searchReview?: SearchReview;
   error?: string;
+}
+
+export interface SearchReview {
+  id: string;
+  taskId: string;
+  kind?: 'list_batch' | 'candidate_batch';
+  status: 'pending' | 'answered';
+  query: string;
+  groupId?: string;
+  observedCount?: number;
+  recognizedCount?: number;
+  unreadableCount?: number;
+  duplicateCount?: number;
+  repeatedScanCount?: number;
+  loadActions?: number;
+  failedLoads?: number;
+  scrollTopBefore?: number | null;
+  scrollTopAfter?: number | null;
+  scannedCount?: number;
+  candidates: (Pick<
+    Job,
+    'id' | 'externalId' | 'title' | 'company' | 'salaryText' | 'url'
+  > & { city?: string; recommended?: boolean; recommendationReason?: string })[];
+  choice?: 'keep' | 'skip' | 'pause';
+  selectedIds?: string[];
+  autoAcceptFuture?: boolean;
+  createdAt: string;
+  answeredAt?: string;
+}
+
+export interface SearchBatchTelemetry {
+  commandId?: string;
+  at?: string;
+  query?: string;
+  verified?: number;
+  candidates?: number;
+  newCards?: number;
+  loadActions?: number;
+  successfulLoads?: number;
+  observed?: number;
+  uniqueObserved?: number;
+  duplicates?: number;
+  repeatedScans?: number;
+  failedLoads?: number;
+  scrollTopBefore?: number | null;
+  scrollTopAfter?: number | null;
+  bottomRetry?: {
+    attempted?: boolean;
+    from?: number;
+    to?: number;
+    loadedNew?: boolean;
+  } | null;
+  endEvidence?: 'bottom_retry_no_new' | 'page_marker_or_empty' | null;
+  advanced?: boolean;
+  stopReason?: string;
 }
 export interface Conversation {
   id: string;
+  connector?: 'boss' | 'liepin';
   title?: string;
   mode: Mode;
   createdAt: string;
@@ -243,6 +325,7 @@ export interface Settings {
   dailyBudget: number;
   monitorReplies: boolean;
   autoPrepareResume: boolean;
+  searchBatchReview?: boolean;
   baseUrl: string;
   model: string;
   hasApiKey: boolean;
@@ -396,6 +479,7 @@ export interface ContactBatch {
   id: string;
   taskId: string;
   mode: Mode;
+  platform?: 'boss' | 'liepin';
   source: 'request' | 'history';
   status: 'in_progress' | 'required_action' | 'completed';
   createdAt: string;
@@ -425,5 +509,6 @@ export interface MessageInput {
   requestId: string;
   prompt: string;
   mode: Mode;
+  connector?: 'boss' | 'liepin';
   conversationId?: string;
 }

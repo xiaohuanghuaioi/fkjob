@@ -8,6 +8,8 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 
+from app.domain import library
+from app.domain.diagnostics import export_run, traces
 from app.domain.schemas import (
     BossAccessGuardInput,
     BossRecoveryCheckInput,
@@ -19,12 +21,16 @@ from app.domain.schemas import (
     HeartbeatInput,
     ImportInput,
     JobPatch,
+    LiepinContactInput,
+    LiepinImportInput,
     MessageInput,
     ResolveInput,
     ResultInput,
+    SearchReviewInput,
     SettingsInput,
     TaskInput,
 )
+from app.domain.search_review import answer_review
 from app.domain.service import JobService
 from app.domain.sync import changes_after
 from app.infra.db import require
@@ -95,6 +101,39 @@ async def delete_conversation(id: str, s: Service, request: Request) -> dict[str
 @router.patch("/conversations/{id}")
 async def rename_conversation(id: str, body: ConversationPatch, s: Service) -> dict[str, Any]:
     return await s.rename_conversation(id, body.title)
+
+
+@router.post("/tasks/{id}/search-review")
+async def search_review(id: str, body: SearchReviewInput, s: Service) -> dict[str, Any]:
+    return await answer_review(
+        s,
+        id,
+        body.reviewId,
+        body.choice,
+        body.selectedIds,
+        body.autoAcceptFuture,
+    )
+
+
+@router.get("/tasks/{id}/diagnostics")
+async def task_diagnostics(
+    id: str,
+    s: Service,
+    after: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict[str, Any]:
+    return await traces(s.db, id, after, limit)
+
+
+@router.get("/tasks/{id}/diagnostics/export")
+async def export_task_diagnostics(id: str, s: Service) -> StreamingResponse:
+    async with s.db.read() as session:
+        task = await require(session, "task", id)
+    return StreamingResponse(
+        export_run(s.db, task["id"]),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="fkjob-run-diagnostics.ndjson"'},
+    )
 
 
 @router.post("/tasks/{id}/{action}")
@@ -207,9 +246,29 @@ async def fact(body: FactInput, s: Service) -> dict[str, Any]:
     return await s.update_fact(body.id, body.status)
 
 
+@router.get("/library")
+async def library_documents(s: Service) -> dict[str, Any]:
+    return {"documents": await library.documents(s)}
+
+
+@router.post("/library")
+async def import_library_document(body: library.DocumentInput, s: Service) -> dict[str, Any]:
+    return await library.import_document(s, body)
+
+
+@router.post("/library/{id}/evidence")
+async def library_evidence(id: str, body: library.EvidenceInput, s: Service) -> dict[str, Any]:
+    return await library.add_evidence(s, id, body)
+
+
+@router.delete("/library/{id}")
+async def remove_library_document(id: str, s: Service) -> dict[str, bool]:
+    return await library.delete_document(s, id)
+
+
 @router.get("/commands")
-async def commands(s: Service) -> dict[str, Any]:
-    return {"commands": await s.commands()}
+async def commands(s: Service, writesOnly: bool = False) -> dict[str, Any]:
+    return {"commands": await s.commands(writes_only=writesOnly)}
 
 
 @router.post("/commands/{id}/resolve")
@@ -226,6 +285,11 @@ async def recheck_contact_batch(id: str, request: Request) -> dict[str, Any]:
 @router.get("/bridge/pairing")
 async def pairing(s: Service) -> dict[str, str]:
     return {"token": s.token}
+
+
+@router.post("/bridge/liepin/import", dependencies=[Depends(bridge_auth)])
+async def import_liepin(body: LiepinImportInput, s: Service) -> dict[str, Any]:
+    return await s.import_liepin_jobs(body.jobs)
 
 
 @router.post("/bridge/heartbeat", dependencies=[Depends(bridge_auth)])
@@ -274,6 +338,21 @@ async def boss_connection(request: Request) -> dict[str, Any]:
     return request.app.state.container.boss_browser.state()
 
 
+@router.get("/connectors/liepin")
+async def liepin_connection(request: Request) -> dict[str, Any]:
+    return await request.app.state.container.liepin_browser.probe()
+
+
+@router.post("/connectors/liepin/connect")
+async def connect_liepin(request: Request) -> dict[str, Any]:
+    return await request.app.state.container.liepin_browser.connect()
+
+
+@router.post("/connectors/liepin/disconnect")
+async def disconnect_liepin(request: Request) -> dict[str, Any]:
+    return await request.app.state.container.liepin_browser.disconnect()
+
+
 @router.post("/connectors/boss/pause-access")
 async def pause_boss_access(
     body: BossAccessGuardInput, s: Service, request: Request
@@ -287,6 +366,13 @@ async def pause_boss_access(
 @router.post("/connectors/boss/connect")
 async def connect_boss(request: Request) -> dict[str, Any]:
     result = await request.app.state.container.boss_browser.connect()
+    request.app.state.container.db.notify()
+    return result
+
+
+@router.post("/connectors/liepin/contact")
+async def contact_liepin(body: LiepinContactInput, request: Request) -> dict[str, Any]:
+    result = await request.app.state.container.jobs.contact_liepin(body.jobId)
     request.app.state.container.db.notify()
     return result
 

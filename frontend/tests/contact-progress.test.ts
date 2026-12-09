@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
-import { contactBatchSummary } from '../src/features/agent/contact-progress';
+
 import type { ContactBatch } from '../shared/types';
+import { contactBatchSummary } from '../src/features/agent/contact-progress';
 
 function batch(counts: Partial<ContactBatch['counts']>): ContactBatch {
   return {

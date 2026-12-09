@@ -8,15 +8,13 @@ import pytest_asyncio
 from app.ai.provider import Provider
 from app.composition import build_container
 from app.core.config import Settings
-from app.domain.greetings import REPORTS, report_context
+from app.domain.greetings import report_context
 from app.domain.profile import load_profile
 from app.domain.resume import build_resume
-from app.domain.resume_template import ADDITIONS_PATH, BASE_NAME, resume_html
+from app.domain.resume_template import ADDITIONS_NAME, BASE_NAME, resume_html
 from app.domain.schemas import SettingsInput, TaskInput
 from app.domain.tailoring import job_focus
 from app.infra.db import items, put, require
-
-ROOT = Path("/Users/xiaohuanghua/Documents/hhh/2026/resume/misc/reports/resume-memect")
 
 
 @pytest.mark.parametrize(
@@ -59,14 +57,14 @@ async def test_both_writers_receive_jd_positioning(
     assert calls[0] == calls[1]
 
 
-def test_fullstack_retrieval_keeps_server_evidence_with_frontend_heavy_jd(tmp_path):
+def test_fullstack_retrieval_keeps_server_evidence_with_frontend_heavy_jd(tmp_path, sample_reports):
     job = {
         "title": "全栈开发工程师",
         "description": "React Vue TypeScript 前端交互组件状态管理工作台工程化，Python 后端接口和数据持久化。",
     }
     # The curated handbook passes every project. Check the ranked fallback separately.
-    shutil.copytree(ROOT / "projects", tmp_path / "projects")
-    shutil.copy2(ROOT / "project-ownership.json", tmp_path / "project-ownership.json")
+    shutil.copytree(sample_reports / "projects", tmp_path / "projects")
+    shutil.copy2(sample_reports / "project-ownership.json", tmp_path / "project-ownership.json")
     reports = report_context(tmp_path, job, load_profile(tmp_path)["facts"])
     assert any(
         any(term in r["excerpt"] for term in ("FastAPI", "Django", "SQLAlchemy"))
@@ -76,27 +74,25 @@ def test_fullstack_retrieval_keeps_server_evidence_with_frontend_heavy_jd(tmp_pa
 
 
 @pytest_asyncio.fixture
-async def resume_service(tmp_path, monkeypatch):
+async def resume_service(tmp_path, monkeypatch, sample_reports):
     c = await build_container(Settings(data_dir=tmp_path / "data"))
     s = c.jobs
     await s.create_task(TaskInput(prompt="上海前端或全栈22-30K", mode="demo"))
     s.config.reports_dir = tmp_path / "reports"
     projects = s.config.reports_dir / "projects"
     projects.mkdir(parents=True)
-    shutil.copy2(ROOT / BASE_NAME, s.config.reports_dir / BASE_NAME)
-    approved = tmp_path / "resume-projects.md"
-    shutil.copy2(ADDITIONS_PATH, approved)
-    monkeypatch.setattr("app.domain.resume_template.ADDITIONS_PATH", approved)
-    (projects / REPORTS["fact_pdfapp_front"][0]).write_text(
+    shutil.copy2(sample_reports / BASE_NAME, s.config.reports_dir / BASE_NAME)
+    shutil.copy2(sample_reports / ADDITIONS_NAME, s.config.reports_dir / ADDITIONS_NAME)
+    (projects / "front.md").write_text(
         "# PDF2App\n## 前端\nReact TypeScript 任务工作台、创建和预览。"
     )
-    (projects / REPORTS["fact_pdfapp_backend"][0]).write_text(
+    (projects / "build.md").write_text(
         "# 构建后端\n## 后端\nDjango Python 数据模型和异步任务处理。"
     )
     await s.save_settings(SettingsInput(apiKey="test-key"))
     job = next(j for j in (await s.dashboard("demo"))["jobs"] if len(j["description"]) >= 80)
     async with s.db.transaction() as session:
-        job.update(mode="live", title="AI全栈工程师")
+        job.update(title="AI全栈工程师")
         await put(session, "job", job)
 
     async def pdf(content, path, chrome):
@@ -118,7 +114,9 @@ def resume_output(data):
     }
 
 
-async def test_resume_preserves_base_verbatim_and_coalesces_requests(resume_service, monkeypatch):
+async def test_resume_preserves_base_verbatim_and_coalesces_requests(
+    resume_service, monkeypatch, sample_reports
+):
     s, job = resume_service
     started, release = asyncio.Event(), asyncio.Event()
     calls = 0
@@ -127,7 +125,7 @@ async def test_resume_preserves_base_verbatim_and_coalesces_requests(resume_serv
         nonlocal calls
         calls += 1
         assert data["jd"]["description"] == job["description"]
-        assert data["baseResume"] == (ROOT / BASE_NAME).read_text()
+        assert data["baseResume"] == (sample_reports / BASE_NAME).read_text()
         assert "Phoenix、PDF2App 固定保留" in system
         started.set()
         await release.wait()
@@ -145,7 +143,7 @@ async def test_resume_preserves_base_verbatim_and_coalesces_requests(resume_serv
     assert f"# {profile['name']}" in result["content"]
     assert profile["email"] in result["content"]
     assert profile["employment"][0]["period"] in result["content"]
-    assert result["content"] == (ROOT / BASE_NAME).read_text()
+    assert result["content"] == (sample_reports / BASE_NAME).read_text()
     assert result["generation"]["selection"]["port"] is False
     assert result["pageCount"] == 2
     assert (await s.prepare_resume(job["id"]))["id"] == result["id"]
@@ -187,7 +185,7 @@ async def test_bad_or_stale_resume_never_becomes_ready(resume_service, monkeypat
             source = s.config.reports_dir / BASE_NAME
             source.write_text(source.read_text() + "\n新底稿")
         else:
-            source = s.config.reports_dir.parent / "resume-projects.md"
+            source = s.config.reports_dir / ADDITIONS_NAME
             source.write_text(source.read_text() + "\n项目补充改变")
         return output
 
@@ -238,7 +236,9 @@ async def test_real_resume_entry_uses_fixed_blocks_not_the_old_full_rewriter(
     assert "### 投资 Wiki" not in main
 
 
-async def test_old_resume_can_be_viewed_but_cannot_be_submitted(resume_service, monkeypatch):
+async def test_old_resume_can_be_viewed_but_cannot_be_submitted(
+    resume_service, monkeypatch, sample_reports
+):
     s, job = resume_service
 
     async def decide(settings, system, data):
@@ -249,11 +249,11 @@ async def test_old_resume_can_be_viewed_but_cannot_be_submitted(resume_service, 
     result.pop("generation")
     async with s.db.transaction() as session:
         await put(session, "resume", result)
-    with pytest.raises(ValueError, match="14号底稿重新生成"):
+    with pytest.raises(ValueError, match="重新生成"):
         await s.submit_resume(result["id"])
     new = await s.prepare_resume(job["id"])
     assert new["id"] != result["id"]
-    assert new["content"] == (ROOT / BASE_NAME).read_text()
+    assert new["content"] == (sample_reports / BASE_NAME).read_text()
     async with s.db.transaction() as session:
         assert (await require(session, "resume", result["id"]))["content"] == result["content"]
 
@@ -265,8 +265,8 @@ async def test_resume_fails_closed_when_base_missing_instead_of_searching_report
         await s.prepare_resume(job["id"])
 
 
-def test_tailored_resume_escapes_all_generated_text():
-    profile = load_profile(ROOT)
+def test_tailored_resume_escapes_all_generated_text(sample_reports):
+    profile = load_profile(sample_reports)
     content, html = build_resume(
         {"title": "全栈工程师"},
         profile,

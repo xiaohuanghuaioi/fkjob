@@ -1,20 +1,24 @@
 import { useState } from 'react';
+
 import { ArrowUpRight, FileText, Inbox, RefreshCw } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
+
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
 } from '@/components/ui/empty';
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Input } from '@/components/ui/input';
+import { toast } from '@/components/ui/toast';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { labels, time } from '@/lib/api';
 import { usesBaseResume } from '@/lib/resume';
-import { toast } from '@/components/ui/toast';
-import type { Dashboard, Resume, Thread } from '../../../shared/types';
+
+import type { Dashboard, Resume, Thread } from '@shared/types';
+
 import type { Act } from './use-agent';
 
 export const lastRecruiterMessage = (thread: Thread) =>
@@ -101,7 +105,7 @@ export function RecruiterReplies({
           {scanning ? '正在检查回复…' : '检查新回复'}
         </Button>
       </div>
-      {!data.bridge.connected && (
+      {!data.bridge.connected ? (
         <Alert>
           <Inbox />
           <AlertTitle>连接 BOSS 后可检查新回复</AlertTitle>
@@ -112,8 +116,8 @@ export function RecruiterReplies({
             </Button>
           </AlertDescription>
         </Alert>
-      )}
-      {monitor && (
+      ) : null}
+      {monitor ? (
         <Alert variant={monitor.status === 'failed' ? 'destructive' : 'default'}>
           <AlertTitle>
             {scanning
@@ -124,10 +128,10 @@ export function RecruiterReplies({
           </AlertTitle>
           <AlertDescription>
             <p role="status">{monitor.message}</p>
-            {monitor.lastCompletedAt && (
+            {monitor.lastCompletedAt ? (
               <p>上次成功检查：{time(monitor.lastCompletedAt)}</p>
-            )}
-            {!!monitor.skipped?.length && (
+            ) : null}
+            {monitor.skipped?.length ? (
               <details>
                 <summary>
                   {monitor.skipped.length} 个会话暂未读到，不能判断是否有回复
@@ -143,10 +147,10 @@ export function RecruiterReplies({
                   })}
                 </ul>
               </details>
-            )}
+            ) : null}
           </AlertDescription>
         </Alert>
-      )}
+      ) : null}
       <div className="hr-replies-controls">
         <ToggleGroup
           value={[filter]}
@@ -204,7 +208,7 @@ export function RecruiterReplies({
                     >
                       {thread.intent === 'rejection' ? '不合适' : labels[thread.intent]}
                     </Badge>
-                    {thread.unread && <Badge variant="outline">未查看</Badge>}
+                    {thread.unread ? <Badge variant="outline">未查看</Badge> : null}
                   </span>
                   <span className="muted-note">
                     {thread.title}
@@ -217,8 +221,8 @@ export function RecruiterReplies({
                   <Button size="sm" variant="ghost" onClick={() => openJob(thread)}>
                     查看完整对话
                   </Button>
-                  {thread.intent === 'resume_request' &&
-                    (resume && usesBaseResume(resume) && resume.state !== 'failed' ? (
+                  {thread.intent === 'resume_request' ? (
+                    resume && usesBaseResume(resume) && resume.state !== 'failed' ? (
                       <Button
                         size="sm"
                         variant="outline"
@@ -260,8 +264,9 @@ export function RecruiterReplies({
                             ? '按底稿重新生成'
                             : '生成岗位简历'}
                       </Button>
-                    ))}
-                  {job?.url && (
+                    )
+                  ) : null}
+                  {job?.url ? (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -271,7 +276,7 @@ export function RecruiterReplies({
                       原始岗位
                       <ArrowUpRight data-icon="inline-end" />
                     </Button>
-                  )}
+                  ) : null}
                 </div>
               </article>
             );

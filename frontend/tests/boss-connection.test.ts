@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
+import { createElement } from 'react';
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { createElement } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { BossConnectionDialog } from '../src/features/plugins/boss-connection';
+
 import type { BossConnection, Dashboard } from '../shared/types';
+import { BossConnectionDialog } from '../src/features/plugins/boss-connection';
 
 afterEach(cleanup);
 

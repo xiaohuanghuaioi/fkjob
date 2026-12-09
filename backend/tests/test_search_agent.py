@@ -65,7 +65,13 @@ async def test_keyword_suffix_cannot_bypass_exhausted_query(container):
         assert not await items(s, "command")
 
 
-async def test_resume_repairs_legacy_query_at_same_progress_even_after_old_retry_limit(container):
+@pytest.mark.parametrize(
+    ("code", "restore_page"),
+    [("PAGE_NOT_READY", True), ("PAGE_NOT_ACTIVE", False), ("READ_PAUSED", False)],
+)
+async def test_resume_repairs_legacy_query_at_same_progress_even_after_old_retry_limit(
+    container, code, restore_page
+):
     jobs = container.jobs
     task = await jobs.create_task(TaskInput(prompt="上海前端找2个"))
     original_plan = copy.deepcopy(task["searchPlan"])
@@ -86,8 +92,9 @@ async def test_resume_repairs_legacy_query_at_same_progress_even_after_old_retry
                     "queryIndex": 1,
                     "query": "前端工程师 上海 20-30K 招聘 新岗 团队",
                     "city": "上海",
+                    "restoreSearchPage": True,
                 },
-                "result": {"ok": False, "code": "PAGE_NOT_READY"},
+                "result": {"ok": False, "code": code},
             },
         )
     resumed = await jobs.resume_task(task["id"])
@@ -99,6 +106,7 @@ async def test_resume_repairs_legacy_query_at_same_progress_even_after_old_retry
     assert commands[0]["id"] == "legacy-query"
     assert commands[0]["args"]["query"] == "前端工程师"
     assert commands[0]["args"]["queryIndex"] == 0
+    assert commands[0]["args"].get("restoreSearchPage", False) is restore_page
     assert commands[0]["status"] == "queued"
 
 

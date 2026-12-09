@@ -5,6 +5,7 @@ from app.core.config import Settings
 from app.domain.service import JobService
 from app.infra.boss_browser import BossBrowser
 from app.infra.db import Database
+from app.infra.liepin_browser import LiepinBrowser
 
 
 @dataclass
@@ -13,6 +14,7 @@ class Container:
     db: Database
     jobs: JobService
     boss_browser: BossBrowser
+    liepin_browser: LiepinBrowser
 
 
 async def build_container(config: Settings) -> Container:
@@ -24,4 +26,6 @@ async def build_container(config: Settings) -> Container:
     await jobs.initialize()
     boss_browser = BossBrowser(jobs, config)
     jobs.account_recheck = boss_browser.recheck
-    return Container(config, db, jobs, boss_browser)
+    liepin_browser = LiepinBrowser(jobs, config)
+    await liepin_browser.recover()
+    return Container(config, db, jobs, boss_browser, liepin_browser)

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+
 import { Window } from 'happy-dom';
 import { describe, expect, it, vi } from 'vitest';
 const source = readFileSync(
@@ -16,7 +17,18 @@ type Result = {
     target: number;
     loads: number;
     loadActions?: number;
-    cursor?: { url: string; scrollTop: number };
+    duplicateCount?: number;
+    repeatedScanCount?: number;
+    steps?: {
+      seq: number;
+      at: string;
+      action: string;
+      phase: string;
+      scrollTop: number;
+      loadedNew?: boolean;
+      newCards?: number;
+    }[];
+    cursor?: { url: string; scrollTop: number; staleLoads?: number };
   };
 };
 function fixture(html: string, url = 'https://www.zhipin.com/job_detail/test.html') {
@@ -34,13 +46,13 @@ function fixture(html: string, url = 'https://www.zhipin.com/job_detail/test.htm
     return 1;
   }) as unknown as typeof window.setTimeout;
   window.eval(source);
-  const execute = (
+  const { execute } = (
     window as unknown as {
       FKJOBPage: {
         execute: (action: string, args: unknown) => Promise<Result>;
       };
     }
-  ).FKJOBPage.execute;
+  ).FKJOBPage;
   return { window, execute };
 }
 describe('BOSS DOM adapter', () => {
@@ -109,7 +121,7 @@ describe('BOSS DOM adapter', () => {
     expect(result.meta?.cursor?.scrollTop).toBe(0);
     await window.happyDOM.close();
   });
-  it('only reads mounted cards after navigation, without restoring or loading another page', async () => {
+  it('restores a saved position with one paced action when the caller allows one load', async () => {
     const { window, execute } = fixture(`
       <div class="job-card-wrapper"><a class="job-name" href="/job_detail/old.html">前端工程师</a><span class="company-name">公司</span></div>`);
     const moved = vi.fn();
@@ -125,12 +137,12 @@ describe('BOSS DOM adapter', () => {
       cursor: { scrollTop: 30000 },
       excludeIds: ['/job_detail/old.html'],
     });
-    expect(result.meta).toMatchObject({ loadActions: 0, stopReason: 'load_limit' });
-    expect(moved).not.toHaveBeenCalled();
-    expect(wait).not.toHaveBeenCalled();
+    expect(result.meta).toMatchObject({ loadActions: 1, stopReason: 'load_limit' });
+    expect(moved).toHaveBeenCalledTimes(1);
+    expect(wait).toHaveBeenCalled();
     await window.happyDOM.close();
   });
-  it('crosses mounted viewports gradually without treating unchanged cards as exhaustion', async () => {
+  it('counts unchanged scrolls as failed but keeps moving to reach a later batch of jobs', async () => {
     const { window, execute } = fixture(`
       <div class="job-card-wrapper"><a class="job-name" href="/job_detail/old.html">前端工程师</a><span class="company-name">公司</span></div>`);
     const root = window.document.documentElement;
@@ -143,19 +155,88 @@ describe('BOSS DOM adapter', () => {
       set: (value: number) => {
         steps.push(value - top);
         top = value;
+        if (steps.length === 4) {
+          window.document.body.insertAdjacentHTML(
+            'beforeend',
+            '<div class="job-card-wrapper"><a class="job-name" href="/job_detail/fresh.html">前端工程师</a><span class="company-name">公司</span></div>',
+          );
+        }
       },
     });
-    for (let i = 0; i < 4; i++) {
-      const result = await execute('search', {
-        maxJobs: 30,
-        maxPages: 40,
-        allowEmpty: true,
-        excludeIds: ['/job_detail/old.html'],
-        _pacing: { scrollIntervalMs: 20000, waitVariationRatio: 0 },
-      });
-      expect(result.meta).toMatchObject({ loadActions: 1, stopReason: 'load_limit' });
-    }
-    expect(steps).toEqual([450, 450, 450, 450]);
+    const result = await execute('search', {
+      maxJobs: 1,
+      maxPages: 40,
+      allowEmpty: true,
+      excludeIds: ['/job_detail/old.html'],
+      _pacing: { scrollIntervalMs: 20000, waitVariationRatio: 0 },
+    });
+    expect(result.meta).toMatchObject({
+      loadActions: 4,
+      failedLoads: 3,
+      successfulLoads: 1,
+      stopReason: 'target_reached',
+    });
+    expect(steps).toEqual(Array.from({ length: 4 }, () => 570));
+    const receipts = result.meta?.steps ?? [];
+    expect(receipts.map(step => step.seq)).toEqual(
+      receipts.map((_, index) => index + 1),
+    );
+    expect(receipts[0]).toMatchObject({ action: 'read', phase: 'started' });
+    expect(receipts.at(-1)).toMatchObject({ action: 'read', phase: 'completed' });
+    expect(
+      receipts.filter(step => step.action === 'scroll' && step.phase === 'completed'),
+    ).toMatchObject([
+      { scrollTop: 570, loadedNew: false, newCards: 0 },
+      { scrollTop: 1140, loadedNew: false, newCards: 0 },
+      { scrollTop: 1710, loadedNew: false, newCards: 0 },
+      { scrollTop: 2280, loadedNew: true, newCards: 1 },
+    ]);
+    expect(receipts.every(step => Number.isFinite(Date.parse(step.at)))).toBe(true);
+    expect(result.data).toEqual([
+      expect.objectContaining({ externalId: '/job_detail/fresh.html' }),
+    ]);
+    await window.happyDOM.close();
+  });
+  it('reaches the end of already mounted cards in one paced scroll', async () => {
+    const { window, execute } = fixture(`
+      <div id="list" style="overflow-y:auto">
+        <div class="job-card-wrapper"><a class="job-name" href="/job_detail/old.html">旧岗位</a></div>
+      </div>`);
+    const list = window.document.getElementById('list');
+    const card = list?.querySelector('.job-card-wrapper');
+    if (!list || !card) throw new Error('Scroll fixture missing');
+    let top = 0;
+    const moves: number[] = [];
+    Object.defineProperties(list, {
+      clientHeight: { value: 600 },
+      scrollHeight: { value: 6000 },
+      scrollTop: {
+        get: () => top,
+        set: (value: number) => {
+          moves.push(value);
+          top = value;
+          if (top === 5400) {
+            list.insertAdjacentHTML(
+              'beforeend',
+              '<div class="job-card-wrapper"><a class="job-name" href="/job_detail/fresh.html">新岗位</a></div>',
+            );
+          }
+        },
+      },
+    });
+    card.getBoundingClientRect = () => new window.DOMRect(0, 5800 - top, 100, 200);
+    const wait = vi.spyOn(window, 'setTimeout');
+    const result = await execute('search', {
+      maxJobs: 1,
+      excludeIds: ['/job_detail/old.html'],
+      _pacing: { scrollIntervalMs: 20000, waitVariationRatio: 0 },
+    });
+    expect(moves).toEqual([5400]);
+    expect(wait).toHaveBeenCalledWith(expect.any(Function), 20000);
+    expect(result.meta).toMatchObject({ loadActions: 1, stopReason: 'target_reached' });
+    expect(result.data).toEqual([
+      expect.objectContaining({ externalId: '/job_detail/fresh.html' }),
+    ]);
     await window.happyDOM.close();
   });
   it('restores a saved list position gradually after a paced wait and preserves progress', async () => {
@@ -193,12 +274,12 @@ describe('BOSS DOM adapter', () => {
     ]);
     expect(result.meta?.cursor).toMatchObject({
       url: 'https://www.zhipin.com/web/geek/jobs?query=%E5%89%8D%E7%AB%AF&city=101020100',
-      scrollTop: Math.floor(window.innerHeight * 0.75),
+      scrollTop: Math.floor(window.innerHeight * 0.95),
     });
     expect(delays.every(delay => delay >= 5000)).toBe(true);
     await window.happyDOM.close();
   });
-  it('carries stalled scrolls across chunks and reaches the next page instead of looping', async () => {
+  it('continues to the next page after one empty scroll at the bottom across chunks', async () => {
     const { window, execute } = fixture(
       `
       <main id="jobs"><div class="job-card-wrapper"><a class="job-name" href="/job_detail/old.html">前端工程师</a><span class="company-name">公司</span></div></main>
@@ -215,22 +296,22 @@ describe('BOSS DOM adapter', () => {
     next?.addEventListener('click', clicked);
     const args = {
       maxJobs: 1,
-      maxPages: 2,
+      maxPages: 1,
       allowEmpty: true,
       excludeIds: ['/job_detail/old.html'],
       _pacing: { scrollIntervalMs: 5000, waitVariationRatio: 0 },
     };
     const first = await execute('search', args);
     const second = await execute('search', { ...args, cursor: first.meta?.cursor });
-    expect(first.meta?.stopReason).toBe('load_limit');
-    expect(second.meta?.stopReason).toBe('load_limit');
-    expect(clicked).not.toHaveBeenCalled();
-    const third = await execute('search', { ...args, cursor: second.meta?.cursor });
+    expect(first.meta).toMatchObject({ stopReason: 'load_limit', failedLoads: 2 });
+    expect(second.meta).toMatchObject({
+      stopReason: 'target_reached',
+      successfulLoads: 1,
+    });
     expect(clicked).toHaveBeenCalledTimes(1);
-    expect(third.data).toEqual([
+    expect(second.data).toEqual([
       expect.objectContaining({ externalId: '/job_detail/new-page.html' }),
     ]);
-    expect(third.meta?.stopReason).toBe('target_reached');
     await window.happyDOM.close();
   });
   it('distinguishes an unchanging result path from an explicit empty search', async () => {
@@ -242,13 +323,103 @@ describe('BOSS DOM adapter', () => {
       maxPages: 2,
       allowEmpty: true,
       excludeIds: ['/job_detail/old.html'],
-      _pacing: { scrollIntervalMs: 5000, waitVariationRatio: 0 },
+      _pacing: {
+        scrollIntervalMs: 5000,
+        waitVariationRatio: 0,
+        maxSearchLoadActions: 4,
+      },
     };
-    await execute('search', args);
-    await execute('search', args);
-    const result = await execute('search', args);
+    const first = await execute('search', args);
+    const result = await execute('search', { ...args, cursor: first.meta?.cursor });
+    expect(first.meta).toMatchObject({ stopReason: 'no_more_results', loadActions: 2 });
     expect(result.ok).toBe(true);
-    expect(result.meta?.stopReason).toBe('loading_stalled');
+    expect(result.meta).toMatchObject({
+      stopReason: 'no_more_results',
+      loadActions: 2,
+      endEvidence: 'bottom_retry_no_new',
+    });
+    expect(result.data).toEqual([]);
+    const resumed = await execute('search', {
+      ...args,
+      cursor: { ...result.meta?.cursor, staleLoads: 0 },
+    });
+    expect(resumed.meta).toMatchObject({
+      stopReason: 'no_more_results',
+      loadActions: 2,
+      endEvidence: 'bottom_retry_no_new',
+    });
+    await window.happyDOM.close();
+  });
+  it('keeps reading after two unchanged bottom loads until late jobs arrive', async () => {
+    const { window, execute } = fixture(`
+      <main id="jobs"><div class="job-card-wrapper"><a class="job-name" href="/job_detail/old.html">前端工程师</a></div></main>`);
+    let steps = 0;
+    Object.defineProperty(window.document.documentElement, 'scrollTop', {
+      get: () => 0,
+      set: () => {
+        if (++steps === 4) {
+          window.document
+            .querySelector('#jobs')
+            ?.insertAdjacentHTML(
+              'beforeend',
+              '<div class="job-card-wrapper"><a class="job-name" href="/job_detail/late.html">前端工程师</a></div>',
+            );
+        }
+      },
+    });
+    const result = await execute('search', {
+      maxJobs: 1,
+      allowEmpty: true,
+      excludeIds: ['/job_detail/old.html'],
+    });
+    expect(result.meta).toMatchObject({
+      loadActions: 4,
+      failedLoads: 3,
+      stopReason: 'target_reached',
+    });
+    expect(result.data).toEqual([
+      expect.objectContaining({ externalId: '/job_detail/late.html' }),
+    ]);
+    await window.happyDOM.close();
+  });
+  it('recognizes the explicit end of a populated BOSS results list', async () => {
+    const { window, execute } = fixture(`
+      <main class="job-list-box">
+        <div class="job-card-wrapper"><a class="job-name" href="/job_detail/old.html">前端工程师</a></div>
+        <div class="no-more">没有更多职位了</div>
+      </main>`);
+    const result = await execute('search', { maxJobs: 10, allowEmpty: true });
+    expect(result.meta).toMatchObject({
+      stopReason: 'no_more_results',
+      loadActions: 0,
+    });
+    expect(result.data).toEqual([
+      expect.objectContaining({ externalId: '/job_detail/old.html' }),
+    ]);
+    await window.happyDOM.close();
+  });
+  it('pauses a clamped viewport after three unchanged bottom checks without claiming exhaustion', async () => {
+    const { window, execute } = fixture(`
+      <div class="job-card-wrapper"><a class="job-name" href="/job_detail/old.html">AI应用工程师</a></div>`);
+    const viewport = window.document.documentElement;
+    const setTop = vi.fn();
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 600 },
+      scrollHeight: { value: 45000 },
+      scrollTop: { get: () => 44400, set: setTop },
+    });
+    const result = await execute('search', {
+      maxJobs: 10,
+      maxPages: 20,
+      allowEmpty: true,
+      excludeIds: ['/job_detail/old.html'],
+    });
+    expect(setTop).toHaveBeenCalledTimes(3);
+    expect(result.meta).toMatchObject({
+      stopReason: 'no_more_results',
+      loadActions: 2,
+      endEvidence: 'bottom_retry_no_new',
+    });
     expect(result.data).toEqual([]);
     await window.happyDOM.close();
   });
@@ -336,7 +507,7 @@ describe('BOSS DOM adapter', () => {
     window.eval(source);
     expect(
       (window as unknown as { FKJOBPage: { version: string } }).FKJOBPage.version,
-    ).toBe('0.26');
+    ).toBe('0.33');
     await window.happyDOM.close();
   });
   it('uses the target company sidebar and ignores job titles and recommended companies', async () => {
@@ -438,7 +609,7 @@ describe('BOSS DOM adapter', () => {
     });
     await window.happyDOM.close();
   });
-  it('reaches 150 unique jobs across resumable one-load batches without burst loading', async () => {
+  it('reaches 150 unique jobs across resumable paced batches without burst loading', async () => {
     const { window, execute } = fixture('<main id="jobs"></main>');
     const root = window.document.documentElement;
     Object.defineProperty(window.document, 'scrollingElement', { value: root });
@@ -466,8 +637,8 @@ describe('BOSS DOM adapter', () => {
         excludeIds: [...ids],
       });
       expect(result.ok).toBe(true);
-      expect(batch - before).toBeLessThanOrEqual(1);
-      expect(result.meta?.loadActions).toBeLessThanOrEqual(1);
+      expect(batch - before).toBeLessThanOrEqual(20);
+      expect(result.meta?.loadActions).toBeLessThanOrEqual(20);
       for (const row of result.data as { externalId: string }[])
         ids.add(row.externalId);
     }
@@ -498,9 +669,12 @@ describe('BOSS DOM adapter', () => {
     for (let i = 0; i < 10; i++) {
       result = await execute('search', {
         maxJobs: 1,
-        maxPages: 12,
+        maxPages: 2,
         allowEmpty: true,
-        excludeIds: Array.from({ length: 8 }, (_, i) => `/job_detail/${i}.html`),
+        excludeIds: Array.from(
+          { length: 8 },
+          (_, excludedIndex) => `/job_detail/${excludedIndex}.html`,
+        ),
       });
       if ((result.data as unknown[]).length) break;
       expect(result.meta?.stopReason).toBe('load_limit');
@@ -525,7 +699,10 @@ describe('BOSS DOM adapter', () => {
     await execute('search', args);
     const result = await execute('search', args);
     expect(result.data).toEqual([expect.objectContaining({ title: '新岗位' })]);
-    expect(result.meta?.stopReason).toBe('loading_stalled');
+    expect(result.meta?.stopReason).toBe('no_more_results');
+    // One excluded job remains one duplicate even after many DOM polls.
+    expect(result.meta).toMatchObject({ duplicateCount: 1, uniqueObserved: 2 });
+    expect(result.meta?.repeatedScanCount).toBeGreaterThan(1);
     await window.happyDOM.close();
   });
   it.each([0, 1])(
@@ -564,9 +741,9 @@ describe('BOSS DOM adapter', () => {
       });
       expect(first.ok).toBe(true);
       expect(first.meta).toMatchObject({ stopReason: 'load_limit', target: 150 });
-      expect(elapsed).toBeLessThanOrEqual(45000);
+      expect(elapsed).toBeLessThanOrEqual(305000);
       expect(delays.every(delay => delay === 5000 * (1 + ratio))).toBe(true);
-      expect(delays).toHaveLength(1);
+      expect(delays).toHaveLength(20);
       const rows = first.data as { externalId: string }[];
       const second = await execute('search', {
         maxJobs: 150 - rows.length,
@@ -610,7 +787,8 @@ describe('BOSS DOM adapter', () => {
       _pacing: { scrollIntervalMs: 5000, waitVariationRatio: 1 },
     });
     const actionDelays = delays.filter(delay => delay >= 5000);
-    expect(actionDelays).toEqual([5000, 10000]);
+    expect(actionDelays.slice(0, 2)).toEqual([5000, 10000]);
+    expect(actionDelays.every(delay => delay >= 5000)).toBe(true);
     random.mockRestore();
     await window.happyDOM.close();
   });
@@ -691,7 +869,7 @@ describe('BOSS DOM adapter', () => {
     const result = await execute('search', args);
     expect(result.ok).toBe(true);
     expect(result.data).toEqual([]);
-    expect(result.meta?.stopReason).toBe('loading_stalled');
+    expect(result.meta?.stopReason).toBe('no_more_results');
     await window.happyDOM.close();
   });
   it.each([
@@ -1355,16 +1533,18 @@ it('reads an HR conversation by company and recruiter even when the sidebar omit
     fullChat(deliveredRow(), '其他岗位'),
     'https://www.zhipin.com/web/geek/chat',
   );
-  const row = window.document.querySelector('.friend-content')!;
+  const row = window.document.querySelector('.friend-content');
+  const position = window.document.querySelector('.position-name');
+  const messages = window.document.querySelector('.im-list');
+  const send = window.document.querySelector('.send-message');
+  if (!row || !position || !messages || !send) throw new Error('Chat fixture missing');
   row.addEventListener('click', () => {
-    window.document.querySelector('.position-name')!.textContent = chatArgs.title;
-    window.document.querySelector('.im-list')!.innerHTML =
+    position.textContent = chatArgs.title;
+    messages.innerHTML =
       '<li class="item-friend" data-mid="hr-request"><span class="text-content">方便发份简历吗？</span></li>';
   });
   let sends = 0;
-  window.document
-    .querySelector('.send-message')!
-    .addEventListener('click', () => sends++);
+  send.addEventListener('click', () => sends++);
   const result = await execute('messages', { jobs: [{ id: 'job1', ...chatArgs }] });
   expect(result).toMatchObject({
     ok: true,
@@ -1385,8 +1565,9 @@ it('reports ambiguous recruiter identities as unchecked rather than attaching th
     ),
     'https://www.zhipin.com/web/geek/chat',
   );
-  const entry = window.document.querySelector('.user-list li')!;
-  entry.parentElement!.append(entry.cloneNode(true));
+  const entry = window.document.querySelector('.user-list li');
+  if (!entry?.parentElement) throw new Error('Recruiter list fixture missing');
+  entry.parentElement.append(entry.cloneNode(true));
   const result = await execute('messages', { jobs: [{ id: 'job1', ...chatArgs }] });
   expect(result).toMatchObject({
     ok: false,

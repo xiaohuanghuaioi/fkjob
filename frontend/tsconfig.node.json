@@ -17,7 +17,8 @@
     "strict": true,
     "moduleResolution": "bundler",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@shared/*": ["./shared/*"]
     },
     "jsx": "react-jsx"
   },

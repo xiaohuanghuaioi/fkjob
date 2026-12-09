@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 from collections import Counter
 
 import httpx
@@ -7,20 +8,20 @@ import pytest_asyncio
 
 from app.composition import build_container
 from app.core.config import Settings
-from app.domain.greetings import REPORTS
 from app.domain.schemas import JobInput, SettingsInput, TaskInput
 from app.infra.db import get, items, put, require
 
 
 @pytest_asyncio.fixture
-async def draft_queue(tmp_path):
+async def draft_queue(tmp_path, sample_reports):
     container = await build_container(Settings(data_dir=tmp_path / "data"))
     jobs = container.jobs
     task = await jobs.create_task(TaskInput(prompt="上海22-30K前端或全栈", mode="demo"))
     jobs.config.reports_dir = tmp_path / "reports"
     root = jobs.config.reports_dir / "projects"
     root.mkdir(parents=True)
-    (root / REPORTS["fact_pdfapp_backend"][0]).write_text(
+    shutil.copy2(sample_reports / "fact-reports.json", root.parent)
+    (root / "build.md").write_text(
         "# PDF2App\n本人负责 Python 后端构建任务管理。\n## 模块\nCelery、Redis、阶段日志与失败续跑。"
     )
     await jobs.save_settings(SettingsInput(apiKey="test-key"))

@@ -163,3 +163,102 @@ async def test_launch_failure_stops_owned_process_and_preserves_profile(
     if failure == "foreign_endpoint":
         process.terminate.assert_called_once()
         process.wait.assert_awaited_once()
+
+
+async def test_reload_reconnects_to_same_profile_browser_without_opening_another_blank_tab(
+    tmp_path, monkeypatch
+):
+    endpoint = "ws://127.0.0.1:49173/devtools/browser/existing"
+    (tmp_path / "fkjob-control.json").write_text(json.dumps({"endpoint": endpoint}))
+    saved = tmp_path / "fkjob-session.json"
+    saved.write_text("keep existing login")
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    client.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={"webSocketDebuggerUrl": endpoint},
+            request=httpx.Request("GET", "http://127.0.0.1:49173/json/version"),
+        )
+    )
+    monkeypatch.setattr(chrome.httpx, "AsyncClient", lambda **_: client)
+    context = SimpleNamespace(close=AsyncMock())
+    attach = AsyncMock(return_value=context)
+    spawn = AsyncMock()
+    monkeypatch.setattr(chrome, "_browser_context", attach)
+    monkeypatch.setattr(chrome.asyncio, "create_subprocess_exec", spawn)
+    async with chrome.launch_chrome(str(tmp_path), executable_path="chrome") as reused:
+        assert reused is context
+        context.close.assert_not_awaited()
+    spawn.assert_not_awaited()
+    attach.assert_awaited_once_with(endpoint)
+    context.close.assert_awaited_once()
+    assert saved.read_text() == "keep existing login"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "ws://example.org:49173/devtools/browser/foreign",
+        "ws://127.0.0.1:49173/devtools/page/foreign",
+        "ws://user:password@127.0.0.1:49173/devtools/browser/foreign",
+        "ws://127.0.0.1:invalid/devtools/browser/foreign",
+        "ws://127.0.0.1:49173/devtools/browser/old",
+    ],
+)
+async def test_resume_rejects_foreign_endpoints_and_recycled_ports(tmp_path, monkeypatch, endpoint):
+    (tmp_path / "fkjob-control.json").write_text(json.dumps({"endpoint": endpoint}))
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    client.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={"webSocketDebuggerUrl": "ws://127.0.0.1:49173/devtools/browser/other-profile"},
+            request=httpx.Request("GET", "http://127.0.0.1:49173/json/version"),
+        )
+    )
+    monkeypatch.setattr(chrome.httpx, "AsyncClient", lambda **_: client)
+    attach = AsyncMock()
+    monkeypatch.setattr(chrome, "_browser_context", attach)
+    assert await chrome._resume_chrome(tmp_path) is None
+    attach.assert_not_awaited()
+    if endpoint.endswith("/old"):
+        client.get.assert_awaited_once()
+    else:
+        client.get.assert_not_awaited()
+
+
+async def test_fresh_launch_saves_control_endpoint_before_attachment(tmp_path, monkeypatch):
+    reservation = MagicMock()
+    reservation.__enter__.return_value = reservation
+    reservation.getsockname.return_value = ("127.0.0.1", 49173)
+    monkeypatch.setattr(chrome, "socket", SimpleNamespace(socket=lambda: reservation))
+    process = SimpleNamespace(
+        returncode=None, terminate=MagicMock(), kill=MagicMock(), wait=AsyncMock(return_value=0)
+    )
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(chrome.asyncio, "create_subprocess_exec", spawn)
+    endpoint = "ws://127.0.0.1:49173/devtools/browser/fresh"
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    client.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={"webSocketDebuggerUrl": endpoint},
+            request=httpx.Request("GET", "http://127.0.0.1:49173/json/version"),
+        )
+    )
+    monkeypatch.setattr(chrome.httpx, "AsyncClient", lambda **_: client)
+
+    async def interrupted_attachment(value):
+        control = tmp_path / "fkjob-control.json"
+        assert json.loads(control.read_text()) == {"endpoint": value}
+        assert control.stat().st_mode & 0o077 == 0
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(chrome, "_browser_context", interrupted_attachment)
+    with pytest.raises(asyncio.CancelledError):
+        async with chrome.launch_chrome(str(tmp_path), executable_path="chrome"):
+            pytest.fail("Interrupted startup must not yield a browser")
+    process.terminate.assert_called_once()
+    process.wait.assert_awaited_once()

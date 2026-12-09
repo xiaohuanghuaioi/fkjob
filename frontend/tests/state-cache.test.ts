@@ -1,8 +1,9 @@
 import { QueryClient } from '@tanstack/react-query';
 import { expect, it } from 'vitest';
+
+import type { Dashboard, StatePatch, StateUpdate, Transcript } from '../shared/types';
 import { applyState } from '../src/features/agent/state-cache';
 import { createStateSync } from '../src/features/agent/state-sync';
-import type { Dashboard, StatePatch, StateUpdate, Transcript } from '../shared/types';
 
 function cache() {
   const client = new QueryClient();

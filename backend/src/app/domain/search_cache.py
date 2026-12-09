@@ -5,7 +5,8 @@ import json
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.domain.schemas import JobInput
+from app.domain.boss_filters import boss_filters
+from app.domain.schemas import JobInput, SearchGroup
 from app.infra.db import now
 
 DETAIL_TTL = timedelta(hours=6)
@@ -20,7 +21,9 @@ def fresh(at: str | None, ttl: timedelta) -> bool:
         return False
 
 
-def cursor_key(task: dict[str, Any], query: str, account: str) -> str:
+def cursor_key(
+    task: dict[str, Any], query: str, account: str, filters: dict[str, str] | None = None
+) -> str:
     plan = task["searchPlan"]
     # Different filters or accounts can expose a different result order.
     signature = {
@@ -36,6 +39,13 @@ def cursor_key(task: dict[str, Any], query: str, account: str) -> str:
         "excludeSeen": plan.get("excludeSeen", True),
         "taskId": task["id"] if not plan.get("excludeSeen", True) else None,
     }
+    if filters is None and plan.get("groups"):
+        group = SearchGroup.model_validate(plan["groups"][0])
+        filters = boss_filters(group, plan.get("companySizeMin"))
+    if filters:
+        signature["bossFilters"] = filters
+    if plan.get("companySizeMin") is not None:
+        signature["companySizeMin"] = plan["companySizeMin"]
     return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
@@ -52,5 +62,5 @@ def reusable_detail(cached: dict[str, Any] | None, job: dict[str, Any]) -> bool:
     # A changed list card invalidates the old detail, including salary/location.
     return all(
         not job.get(k) or job.get(k) == row.get(k)
-        for k in ("externalId", "title", "company", "city", "salaryText")
+        for k in ("externalId", "title", "company", "companySizeText", "city", "salaryText")
     )

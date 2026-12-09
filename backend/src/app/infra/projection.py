@@ -3,12 +3,20 @@
 import copy
 from typing import Any
 
+from app.domain.search_workflow import search_plan, search_summary
+
 
 def can_continue_search(value: dict[str, Any]) -> bool:
+    if value.get("status") != "completed" or value.get("conversationDeletedAt"):
+        return False
+    if value.get("liepinSearch"):
+        summary = search_summary(value)
+        return bool(
+            summary["pendingDetails"] or (summary["remaining"] and not summary["exhausted"])
+        )
     progress = value.get("searchProgress") or {}
     return bool(
-        value.get("status") == "completed"
-        and value.get("agentRuntime") == "langgraph"
+        value.get("agentRuntime") == "langgraph"
         and value.get("agentConclusion") == "已达到本轮60批读取上限"
         and progress.get("found", 0) < progress.get("target", 0)
     )
@@ -54,4 +62,7 @@ def public_record(kind: str, value: dict[str, Any]) -> dict[str, Any] | None:
         result.pop("accountKey", None)
     if kind == "task":
         result["canContinueSearch"] = can_continue_search(value)
+        result["searchSummary"] = search_summary(value)
+        if plan := search_plan(value):
+            result["searchPlan"] = copy.deepcopy(plan)
     return result

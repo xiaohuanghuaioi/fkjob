@@ -1,7 +1,8 @@
-import { expect, it } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
-import { cacheResumeResult, resumeChanges, usesBaseResume } from '../src/lib/resume';
+import { expect, it } from 'vitest';
+
 import type { Dashboard, Resume } from '../shared/types';
+import { cacheResumeResult, resumeChanges, usesBaseResume } from '../src/lib/resume';
 
 it('distinguishes old rewritten resumes from the fixed base and explains project changes', () => {
   const old = { factIds: ['old'] } as Resume;

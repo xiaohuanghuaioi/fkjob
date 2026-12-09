@@ -4,13 +4,20 @@ import re
 from pathlib import Path
 from typing import Any
 
+from app.domain.library import library_source_current
+
+RESUME_FILES = {
+    "front": "resume-front.md",
+    "full": "resume-ai.md",
+}
+
 
 def report_facts(root: Path) -> list[dict[str, Any]]:
     """Project responsibility explicitly confirmed by the user, with report snapshots."""
     manifest = root / "project-ownership.json"
     if not manifest.is_file():
         return []
-    ownership = json.loads(manifest.read_text())
+    ownership = json.loads(manifest.read_text(encoding="utf-8"))
     facts = []
     for name in ownership["reports"]:
         path = root / "projects" / name
@@ -20,7 +27,7 @@ def report_facts(root: Path) -> list[dict[str, Any]]:
             or not path.resolve().is_relative_to((root / "projects").resolve())
         ):
             continue
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         title = next((line for line in text.splitlines() if line.startswith("# ")), name)
         project = title.removeprefix("# ").split("：")[0].split("｜")[0]
         detail = ownership.get("projectDetails", {}).get(name, {})
@@ -47,6 +54,13 @@ def report_facts(root: Path) -> list[dict[str, Any]]:
 
 
 def sync_report_facts(profile: dict[str, Any], root: Path) -> None:
+    for fact in profile["facts"]:
+        if (
+            fact.get("libraryDocumentId")
+            and fact["status"] == "confirmed"
+            and not library_source_current(fact)
+        ):
+            fact["status"] = "review"
     previous = {f["id"]: f for f in profile["facts"]}
     fresh = report_facts(root)
     for fact in fresh:
@@ -64,18 +78,15 @@ def sync_report_facts(profile: dict[str, Any], root: Path) -> None:
 
 
 def load_profile(root: Path) -> dict[str, Any]:
-    files = {
-        "front": "11-林志意-高级前端简历-精简版.md",
-        "full": "16-林志意-全栈开发简历-AI Coding与游戏应用版.md",
-    }
+    files = RESUME_FILES
     sources = {
-        key: (root / name).read_text() if (root / name).is_file() else ""
+        key: (root / name).read_text(encoding="utf-8") if (root / name).is_file() else ""
         for key, name in files.items()
     }
     facts = []
-    for id, project, text, tags, key, needle, section in json.loads(
-        Path(__file__).with_name("facts.json").read_text()
-    ):
+    fact_catalog = root / "facts.json"
+    entries = json.loads(fact_catalog.read_text(encoding="utf-8")) if fact_catalog.is_file() else []
+    for id, project, text, tags, key, needle, section in entries:
         source = sources[key]
         line = next((line for line in source.splitlines() if needle in line), None)
         if line:
@@ -98,24 +109,21 @@ def load_profile(root: Path) -> dict[str, Any]:
         m = re.search(pattern, all_text, re.M)
         return m[1] if m else default
 
+    profile_metadata = root / "profile.json"
+    metadata = (
+        json.loads(profile_metadata.read_text(encoding="utf-8"))
+        if profile_metadata.is_file()
+        else {}
+    )
     return {
         "id": "profile",
         "name": find(r"^#\s+(.+)$", "我的求职画像"),
         "city": "上海",
-        "headline": "前端与 AI 应用研发 · React / Vue / Python",
-        "years": 7 if all_text else 0,
+        "headline": metadata.get("headline", ""),
+        "years": metadata.get("years", 0),
         "phone": find(r"(1[3-9]\d{9})"),
         "email": find(r"([\w.+-]+@[\w.-]+\.[A-Za-z]+)"),
-        "education": find(r"(淮南师范学院[^\n]*)").replace("**", ""),
-        "employment": [
-            {"company": "文因互联科技有限公司", "role": "研发工程师", "period": "2023/08—至今"},
-            {
-                "company": "上海久晅科技、上海晟烁科技、上海和格信息",
-                "role": "前端工程师",
-                "period": "2019/10—2023/08",
-            },
-        ]
-        if all_text
-        else [],
+        "education": metadata.get("education", ""),
+        "employment": metadata.get("employment", []),
         "facts": facts + report_facts(root),
     }

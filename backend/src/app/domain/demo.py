@@ -7,7 +7,7 @@ from app.infra.db import now
 
 
 def demo_jobs(task: str) -> list[dict[str, Any]]:
-    rows = json.loads(Path(__file__).with_name("demo.json").read_text())
+    rows = json.loads(Path(__file__).with_name("demo.json").read_text(encoding="utf-8"))
     return [
         {
             "id": job_id("boss", f"demo-{i}", "demo"),

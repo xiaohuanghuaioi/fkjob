@@ -1,6 +1,9 @@
 import type { QueryClient } from '@tanstack/react-query';
+
 import { api } from '@/lib/api';
-import type { Dashboard, Mode, StateUpdate, Transcript } from '../../../shared/types';
+
+import type { Dashboard, Mode, StateUpdate, Transcript } from '@shared/types';
+
 import { applyState, patchTranscript } from './state-cache';
 
 // Serialize replay and live updates; cancel obsolete reads before applying newer state.

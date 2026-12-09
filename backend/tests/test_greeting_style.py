@@ -28,8 +28,8 @@ async def test_plain_style_repairs_corporate_copy_once_without_changing_evidence
     direct = "你好，我主导过港口照明系统前端，用 Three.js 做三维展示，动画用 GSAP，也做了设备状态更新和远程控制。想了解一下这个岗位。"
 
     async def fake(settings, system, data):
-        assert "第一条微信" in system and "100—180" in system
-        assert "技术栈要明确写出来" in system and "不要为了简短省掉 JD 核心" in system
+        assert "第一条微信" in system and "60—120" in system
+        assert "一句话只讲一件事" in system and "不要求固定数量" in system
         assert "先识别 JD" in system and "个人职责以 facts 为准" in system
         calls.append(data)
         return {

@@ -8,6 +8,11 @@ import {
   RefreshCw,
   Unplug,
 } from 'lucide-react';
+
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -15,14 +20,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Separator } from '@/components/ui/separator';
 import { api } from '@/lib/api';
-import type { BossConnection, Command, Dashboard } from '../../../shared/types';
+
+import type { BossConnection, Command, Dashboard } from '@shared/types';
+
 import type { Act } from '../agent/use-agent';
 
 export function BossConnectionDialog({
@@ -61,12 +64,17 @@ export function BossConnectionDialog({
   const commands = useQuery({
     queryKey: ['commands'],
     queryFn: ({ signal }) =>
-      api<{ commands: Command[] }>('/commands', undefined, 'GET', signal),
+      api<{ commands: Command[] }>(
+        '/commands?writesOnly=true',
+        undefined,
+        'GET',
+        signal,
+      ),
     enabled: open,
     refetchOnWindowFocus: false,
     refetchInterval: open && !streamConnected ? 15000 : false,
   });
-  const bridge = data.bridge;
+  const { bridge } = data;
   const state = connection.data;
   const connected = !!state?.connected && !connection.isError;
   const ready = connected && state?.ready !== false;
@@ -159,15 +167,15 @@ export function BossConnectionDialog({
                           : '未连接'}
           </Badge>
         </div>
-        {connection.isError && (
+        {connection.isError ? (
           <Alert variant="destructive">
             <AlertTitle>连接检查失败</AlertTitle>
             <AlertDescription>
               请检查本地后端是否已启动，再点击连接重试。
             </AlertDescription>
           </Alert>
-        )}
-        {state?.pageProblem && !accessPaused && (
+        ) : null}
+        {state?.pageProblem && !accessPaused ? (
           <Alert>
             <AlertTitle>任务页面读取已暂停</AlertTitle>
             <AlertDescription>
@@ -175,7 +183,7 @@ export function BossConnectionDialog({
               的操作标签页，处理后在对话中点击继续。
             </AlertDescription>
           </Alert>
-        )}
+        ) : null}
         {connected ? (
           <>
             {browser ? (
@@ -211,11 +219,11 @@ export function BossConnectionDialog({
             )}
             <div className="inline-actions">
               <Button onClick={onUse}>在对话中使用</Button>
-              {browser && (
+              {browser ? (
                 <Button variant="outline" disabled={pending} onClick={connect}>
                   打开 BOSS 窗口
                 </Button>
-              )}
+              ) : null}
               <Button
                 variant="outline"
                 disabled={pending || !ready}
@@ -224,7 +232,7 @@ export function BossConnectionDialog({
                 <RefreshCw data-icon="inline-start" />
                 检查回复
               </Button>
-              {browser && (
+              {browser ? (
                 <Button
                   variant="ghost"
                   disabled={pending}
@@ -235,7 +243,7 @@ export function BossConnectionDialog({
                   <Unplug data-icon="inline-start" />
                   断开连接
                 </Button>
-              )}
+              ) : null}
             </div>
           </>
         ) : (
@@ -293,13 +301,13 @@ export function BossConnectionDialog({
             ? '恢复后需要手动继续任务并重新开启发送权限，旧队列不会自动续发。'
             : '登录状态只保存在这台电脑。关闭 BOSS 窗口会断开连接，下次点击即可重新打开。'}
         </p>
-        {commands.isError && (
+        {commands.isError ? (
           <Alert variant="destructive">
             <AlertTitle>待核实操作加载失败</AlertTitle>
             <AlertDescription>请稍后重试，或关闭后重新打开连接窗口。</AlertDescription>
           </Alert>
-        )}
-        {uncertain.length > 0 && (
+        ) : null}
+        {uncertain.length > 0 ? (
           <>
             <Separator />
             <h3>待核实的操作</h3>
@@ -345,7 +353,7 @@ export function BossConnectionDialog({
               </div>
             ))}
           </>
-        )}
+        ) : null}
       </DialogContent>
     </Dialog>
   );

@@ -1,41 +1,42 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
+
 import { PanelLeft, Search, SquarePen, CircleAlert, ArrowLeft } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { Skeleton } from '@/components/ui/skeleton';
+import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { Skeleton } from '@/components/ui/skeleton';
 import { Toaster } from '@/components/ui/toast';
-import { AgentSidebar } from '@/features/agent/sidebar';
+import { AgentComposer } from '@/features/agent/composer';
+import { ContactLimitAlert } from '@/features/agent/contact-limit-alert';
 import { ConversationSearch } from '@/features/agent/conversation-search';
 import { DeleteConversationDialog } from '@/features/agent/delete-conversation';
-import { RenameConversationDialog } from '@/features/agent/rename-conversation';
-import { AgentComposer } from '@/features/agent/composer';
-import { AgentTranscript } from '@/features/agent/transcript';
-import { ContactLimitAlert } from '@/features/agent/contact-limit-alert';
 import { JobDetail, ResumePreview } from '@/features/agent/job-detail';
+import { LibraryPage } from '@/features/agent/library-page';
+import { RenameConversationDialog } from '@/features/agent/rename-conversation';
 import { SettingsDialog } from '@/features/agent/settings';
-import { RecruiterReplies } from '@/features/agent/replies';
-import { ProfileDialog } from '@/features/agent/resources';
+import { AgentSidebar } from '@/features/agent/sidebar';
+import { AgentTranscript } from '@/features/agent/transcript';
 import { useAgent } from '@/features/agent/use-agent';
-import { PluginsPage } from '@/features/plugins/plugins-page';
 import { BossConnectionDialog } from '@/features/plugins/boss-connection';
+import { PluginsPage } from '@/features/plugins/plugins-page';
 import { applyTheme, readThemeMode, THEME_STORAGE_KEY } from '@/lib/theme';
 import type { ThemeMode } from '@/lib/theme';
-import type { Conversation, MessageInput, Mode } from '../shared/types';
+
+import type { Conversation, MessageInput, Mode } from '@shared/types';
 
 export default function App() {
   const [params, setParams] = useSearchParams();
   const mode: Mode = 'live';
   const selected = params.get('chat');
-  const repliesActive = params.get('view') === 'replies';
+  const libraryActive = ['library', 'replies'].includes(params.get('view') || '');
   const pluginsActive = params.get('view') === 'plugins';
   const pluginId = params.get('plugin');
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [resumeId, setResumeId] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(readThemeMode);
@@ -54,9 +55,20 @@ export default function App() {
     bossActionRequired,
     setBossActionRequired,
   } = useAgent(mode, selected);
-  const data = dashboard.data;
+  const { data } = dashboard;
   const current = transcript.data?.mode === mode ? transcript.data : undefined;
   const latest = current?.tasks.at(-1);
+  const pendingSearchReview = current?.tasks
+    .slice()
+    .reverse()
+    .find(
+      task => task.status !== 'canceled' && task.searchReview?.status === 'pending',
+    )?.searchReview;
+  const selectedConnector = params.get('connector');
+  const connector =
+    selectedConnector === 'boss' || selectedConnector === 'liepin'
+      ? selectedConnector
+      : current?.connector || (latest ? latest.source || 'boss' : undefined);
   useEffect(() => {
     if (selected && transcript.data === null) setParams({});
   }, [selected, transcript.data, setParams]);
@@ -83,8 +95,12 @@ export default function App() {
     setParams(previous => {
       const next = new URLSearchParams(previous);
       next.set('view', 'plugins');
-      if (plugin) next.set('plugin', plugin);
-      else next.delete('plugin');
+      if (plugin) {
+        next.set('plugin', plugin);
+        if (plugin === 'boss' || plugin === 'liepin') next.set('connector', plugin);
+      } else {
+        next.delete('plugin');
+      }
       return next;
     });
     setMobileOpen(false);
@@ -94,6 +110,18 @@ export default function App() {
       const next = new URLSearchParams(previous);
       next.delete('view');
       next.delete('plugin');
+      if (pluginId === 'boss' || pluginId === 'liepin') next.set('connector', pluginId);
+      return next;
+    });
+    window.setTimeout(() => document.getElementById('agent-prompt')?.focus(), 0);
+  };
+  const usePlugin = (example: string | undefined, connectorId: 'boss' | 'liepin') => {
+    if (example) setPrompt(example);
+    setParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete('view');
+      next.delete('plugin');
+      next.set('connector', connectorId);
       return next;
     });
     window.setTimeout(() => document.getElementById('agent-prompt')?.focus(), 0);
@@ -123,10 +151,14 @@ export default function App() {
       requestId: crypto.randomUUID(),
       prompt: prompt.trim(),
       mode,
+      ...(connector ? { connector } : {}),
       ...(selected ? { conversationId: selected } : {}),
     };
     const result = sendMessage(input);
-    setParams({ chat: selected || 'chat_' + input.requestId });
+    setParams({
+      chat: selected || 'chat_' + input.requestId,
+      ...(connector ? { connector } : {}),
+    });
     setPrompt('');
     setMobileOpen(false);
     requestAnimationFrame(() => document.getElementById('agent-prompt')?.focus());
@@ -137,12 +169,12 @@ export default function App() {
   };
   const sidebarProps = {
     data,
-    selected: pluginsActive || repliesActive ? null : selected,
-    repliesActive,
-    onReplies: () => {
+    selected: pluginsActive || libraryActive ? null : selected,
+    libraryActive,
+    onLibrary: () => {
       setParams(previous => {
         const next = new URLSearchParams(previous);
-        next.set('view', 'replies');
+        next.set('view', 'library');
         next.delete('plugin');
         return next;
       });
@@ -170,7 +202,12 @@ export default function App() {
       setMobileOpen(false);
     },
     onProfile: () => {
-      setProfileOpen(true);
+      setParams(previous => {
+        const next = new URLSearchParams(previous);
+        next.set('view', 'library');
+        next.delete('plugin');
+        return next;
+      });
       setMobileOpen(false);
     },
     onClose: () => {
@@ -195,6 +232,9 @@ export default function App() {
       hasKey={data?.settings.hasApiKey}
       model={data?.settings.model}
       bossConnected={data?.bridge.connected}
+      connector={connector}
+      searchReview={pendingSearchReview}
+      act={act}
     />
   );
   return (
@@ -214,7 +254,7 @@ export default function App() {
         <main className="agent-main">
           <header
             className="agent-header"
-            data-active={!!selected || pluginsActive || repliesActive || undefined}
+            data-active={!!selected || pluginsActive || libraryActive || undefined}
           >
             <div className="header-leading">
               <Button
@@ -230,7 +270,7 @@ export default function App() {
               >
                 <PanelLeft />
               </Button>
-              {collapsed && (
+              {collapsed ? (
                 <>
                   <Button
                     variant="ghost"
@@ -253,25 +293,33 @@ export default function App() {
                     <Search />
                   </Button>
                 </>
-              )}
-              {(pluginsActive || repliesActive) && (
+              ) : null}
+              {pluginsActive || libraryActive ? (
                 <Button variant="ghost" size="sm" onClick={returnToChat}>
                   <ArrowLeft data-icon="inline-start" />
                   返回对话
                 </Button>
-              )}
+              ) : null}
               <span className="header-title">
-                {repliesActive
-                  ? 'HR 回复'
+                {libraryActive
+                  ? '资料库'
                   : pluginsActive
                     ? '插件'
                     : selected
                       ? current?.title || current?.tasks[0]?.prompt || '求职对话'
                       : null}
               </span>
+              {!pluginsActive && !libraryActive ? (
+                <span
+                  className="text-muted-foreground text-xs"
+                  aria-label="当前搜索平台"
+                >
+                  {connector === 'liepin' ? '猎聘' : 'BOSS 直聘'}
+                </span>
+              ) : null}
             </div>
           </header>
-          {data?.contactLimit && (
+          {data?.contactLimit ? (
             <div className="mx-auto w-full max-w-3xl px-4 py-2">
               <ContactLimitAlert
                 limit={data.contactLimit}
@@ -279,7 +327,7 @@ export default function App() {
                 onRecheck={() => void act('/connectors/boss/recheck')}
               />
             </div>
-          )}
+          ) : null}
           {dashboard.isError ? (
             <div className="service-error">
               <Alert variant="destructive">
@@ -293,16 +341,9 @@ export default function App() {
                 重试
               </Button>
             </div>
-          ) : repliesActive ? (
+          ) : libraryActive ? (
             data ? (
-              <RecruiterReplies
-                data={data}
-                act={act}
-                pending={pending}
-                onJob={setDetailId}
-                onResume={setResumeId}
-                onConnect={() => openPlugins('boss')}
-              />
+              <LibraryPage act={act} pending={pending} />
             ) : (
               <div className="transcript-loading">
                 <Skeleton className="h-20 w-full" />
@@ -315,10 +356,7 @@ export default function App() {
                 streamConnected={streamConnected}
                 pluginId={pluginId}
                 onSelect={openPlugins}
-                onUse={example => {
-                  if (example) setPrompt(example);
-                  returnToChat();
-                }}
+                onUse={usePlugin}
                 act={act}
                 pending={pending}
               />
@@ -411,7 +449,7 @@ export default function App() {
         onOpenChange={setSearchOpen}
         onSelect={setConversation}
       />
-      {data && (
+      {data ? (
         <>
           <SettingsDialog
             key={settingsOpen ? 'settings-open' : 'settings-closed'}
@@ -420,13 +458,6 @@ export default function App() {
             data={data}
             theme={theme}
             onTheme={setTheme}
-            act={act}
-            pending={pending}
-          />
-          <ProfileDialog
-            open={profileOpen}
-            onClose={() => setProfileOpen(false)}
-            data={data}
             act={act}
             pending={pending}
           />
@@ -460,7 +491,7 @@ export default function App() {
             onUse={() => setBossActionRequired(false)}
           />
         </>
-      )}
+      ) : null}
     </Toaster>
   );
 }

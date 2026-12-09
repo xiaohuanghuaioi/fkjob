@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
 import { createElement } from 'react';
+
 import { fireEvent, render, screen, cleanup } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RecruiterReplies } from '../src/features/agent/replies';
+
 import type { Dashboard, Thread } from '../shared/types';
+import { RecruiterReplies } from '../src/features/agent/replies';
 
 afterEach(cleanup);
 const thread = (id: string, intent: Thread['intent'], text: string): Thread => ({

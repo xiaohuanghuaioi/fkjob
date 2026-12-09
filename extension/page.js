@@ -1,8 +1,10 @@
 (() => {
- if(window.FKJOBPage?.version==='0.26')return;
+ const adapterVersion='0.33';
+ if(window.FKJOBPage?.version===adapterVersion)return;
  let sideEffect=false,sendAttempted=false;
  let searchProgress=null;
  let searchPositionRestored=false;
+ let searchPositionKey='';
  let searchStaleLoads=0;
  const limitNotices=new WeakMap();
  const quotaNotices=new WeakMap();
@@ -93,7 +95,8 @@
  // Keep the stored salary equal to the visible glyphs (e.g. E032 E036 = 15).
  function salaryDigits(value){return value.replace(/[\ue031-\ue03a]/g,c=>String(c.charCodeAt(0)-0xe031));}
  function salary(value){return salaryDigits(value).match(/\d+(?:\.\d+)?\s*[-–~]\s*\d+(?:\.\d+)?\s*[kK万](?:[·•]\d+薪)?/)?.[0]||'';}
- function cards(){const result=[],seen=new Set();for(const card of document.querySelectorAll('.job-card-wrapper,.job-card-wrap,.job-card-box,[class*="job-card-wrapper"]')){if(!visible(card))continue;const a=card.querySelector('a[href*="job_detail"]');if(!a)continue;const url=new URL(a.href),externalId=url.pathname;const title=pick(card,['.job-name','.job-title','[class*="job-name"]']);if(!title||seen.has(externalId))continue;seen.add(externalId);const raw=text(card),company=pick(card,['.company-name','.brand-name','[class*="company-name"]']),compactCompany=!company&&!!card.closest('.job-card-wrap'),tags=[...card.querySelectorAll('.tag-list li')].map(text);result.push({externalId,platform:'boss',title,company:company||(compactCompany?pick(card,['.boss-info .boss-name']):''),city:pick(card,['.job-area','[class*="job-area"]','.company-location']),salaryText:salaryDigits(pick(card,['.job-salary','.salary','[class*="job-salary"]']))||salary(raw),description:pick(card,['.job-info','.job-card-footer','[class*="job-tags"]']),url:a.href,recruiter:compactCompany?'':pick(card,['.boss-name','.boss-info [class*="name"]']),recruiterId:card.dataset.bossId||'',activeText:pick(card,['.boss-active','.boss-online','[class*="active-text"]']),experience:tags.find(t=>/年|经验不限|应届|在校|实习/.test(t))||'',education:tags.find(t=>/博士|硕士|本科|大专|高中|中专|学历不限/.test(t))||''});}return result;}
+ function cardRefs(){const result=[],seen=new Set();for(const card of document.querySelectorAll('.job-card-wrapper,.job-card-wrap,.job-card-box,[class*="job-card-wrapper"]')){if(!visible(card))continue;const a=card.querySelector('a[href*="job_detail"]');if(!a)continue;const url=new URL(a.href),externalId=url.pathname;if(seen.has(externalId))continue;seen.add(externalId);result.push({card,externalId,url:a.href});}return result;}
+ function cardData(ref){const {card,externalId,url}=ref,title=pick(card,['.job-name','.job-title','[class*="job-name"]']);if(!title)return null;const raw=text(card),company=pick(card,['.company-name','.brand-name','[class*="company-name"]']),compactCompany=!company&&!!card.closest('.job-card-wrap'),tags=[...card.querySelectorAll('.tag-list li')].map(text),companySizeText=pick(card,['.company-size','.company-scale','[class*="company-size"]','[class*="scale"]'])||tags.find(t=>/\d[\d,\.]*\s*(?:人|人以上)/.test(t))||'';return{externalId,platform:'boss',title,company:company||(compactCompany?pick(card,['.boss-info .boss-name']):''),companySizeText,city:pick(card,['.job-area','[class*="job-area"]','.company-location']),salaryText:salaryDigits(pick(card,['.job-salary','.salary','[class*="job-salary"]']))||salary(raw),description:pick(card,['.job-info','.job-card-footer','[class*="job-tags"]']),url,recruiter:compactCompany?'':pick(card,['.boss-name','.boss-info [class*="name"]']),recruiterId:card.dataset.bossId||'',activeText:pick(card,['.boss-active','.boss-online','[class*="active-text"]']),experience:tags.find(t=>/年|经验不限|应届|在校|实习/.test(t))||'',education:tags.find(t=>/博士|硕士|本科|大专|高中|中专|学历不限/.test(t))||''};}
  // Pace actions that can load more data. Receipt/DOM polling does not need a
  // long wait because it does not navigate, click or request additional rows.
  const stepBase=args=>Number.isFinite(args?._pacing?.scrollIntervalMs)?Math.max(0,args._pacing.scrollIntervalMs):20000;
@@ -102,67 +105,149 @@
  const stepDelay=args=>stepBase(args)*(1+variation(args));
  async function pacedStep(args){guard();foreground();const base=stepBase(args);await sleep(Math.ceil(base+(stepDelay(args)-base)*Math.random()));guard();foreground();}
  function searchContainer(){let e=document.querySelector('.job-card-box,.job-card-wrapper,.job-card-wrap')?.parentElement;while(e&&!(e.scrollHeight>e.clientHeight+20&&/auto|scroll/.test(getComputedStyle(e).overflowY)))e=e.parentElement;return e||document.scrollingElement||document.documentElement;}
- const scrollDistance=target=>Math.max(1,Math.floor((target.clientHeight||window.innerHeight||600)*.75));
- function scrollList(){const target=searchContainer();target.scrollTop+=scrollDistance(target);}
+ const scrollDistance=target=>Math.max(1,Math.floor((target.clientHeight||window.innerHeight||600)*.95));
+ function mountedListTop(container,card){
+  if(!card||!container.contains(card)||!container.clientHeight)return 0;
+  const viewportTop=container===document.scrollingElement||container===document.documentElement?0:container.getBoundingClientRect().top+container.clientTop;
+  // The cards up to this point have already been read from the DOM. Move to
+  // their end in one paced action, without jumping into unmounted content.
+  return Math.min(container.scrollHeight-container.clientHeight,
+   container.scrollTop+card.getBoundingClientRect().bottom-viewportTop-container.clientHeight);
+ }
+ const canScrollMore=target=>target.scrollTop+target.clientHeight<target.scrollHeight-8;
  function nextPage(){return [...document.querySelectorAll('.options-pages a,.pagination-next,[aria-label="下一页"],.ui-icon-arrow-right')].find(e=>visible(e)&&!e.closest('.disabled,[disabled],[aria-disabled="true"]')&&(e.matches('.pagination-next,[aria-label="下一页"]')||text(e)==='下一页'||e.closest('.options-pages,.pagination')));}
  function searchEmpty(){return /(?:暂无|没有找到|未找到|没有搜索到|未搜索到|暂未找到|暂时没有|没有)[^。！？\n]{0,18}(?:职位|岗位)/.test(text(document.body));}
+ function searchEnd(){return [...document.querySelectorAll(':is(.job-list-box,.job-list-container) :is(.no-more,.list-end,.job-list-end,.load-more-text),.job-list-end')].some(e=>visible(e)&&/^(?:(?:暂时)?没有更多(?:职位|岗位|结果|了)*|已(?:经)?到底(?:了)?|已(?:经)?显示全部(?:职位|岗位|结果))[。！!…]*$/.test(text(e)));}
  async function search(args){
   if(args.maxJobs===0)return{ok:true,data:[],message:'本组待核实岗位已达到目标',meta:{stopReason:'target_reached',target:0,loads:0}};
-  const found=new Map(),excluded=new Set(args.excludeIds||[]),observed=new Set();
-  // One page action per queued batch: every scroll/click is followed by the
-  // backend's persisted quiet interval and counts towards its periodic rest.
-  const target=Math.min(600,Math.max(1,Number(args.maxJobs)||150)),maxLoads=Math.min(2,Math.max(1,Number(args.maxPages)||2));
-  let loads=1,stopReason='',tailIds=[];
-  const deadline=Date.now()+Math.max(45000,stepDelay(args)+5000);
-  if(!searchPositionRestored)searchStaleLoads=Math.max(0,Number(args.cursor?.staleLoads)||0);
-  searchProgress={data:[],collected:0,target,loads,cancelled:false,stopReason:''};
+  const found=new Map(),observedJobs=new Map(),excluded=new Set(args.excludeIds||[]),observed=new Set(),duplicateIds=new Set();
+  // Each scroll or click has a local wait; the backend paces whole batches.
+  const target=Math.min(600,Math.max(1,Number(args.maxJobs)||150));
+  const configuredActions=Number(args?._pacing?.maxSearchLoadActions);
+  const actionLimit=Math.min(20,Math.max(1,Number.isFinite(configuredActions)?configuredActions:20));
+  // maxPages is the caller's requested number of additional list actions;
+  // keep the initial mounted viewport separate from that budget.
+  const maxLoads=Math.min(1+actionLimit,Math.max(1,(Number(args.maxPages)||actionLimit)+1));
+  let loads=1,stopReason='',tailIds=[],lastCard=null,successfulLoads=0,failedLoads=0,stationaryBottomLoads=0;
+  const steps=[];
+  const receipt=(action,phase,extra={})=>{steps.push({seq:steps.length+1,at:new Date().toISOString(),action,phase,loads,collected:found.size,uniqueObserved:observed.size,scrollTop:Number(searchContainer().scrollTop)||0,tailIds:[...tailIds],...extra});};
+  let observedCards=0,repeatedScans=0,scrollTopBefore=0,scrollTopAfter=0,bottomRetry=null;
+  const maxActionWait=Math.max(0,maxLoads-1)*stepDelay(args);
+  const deadline=Date.now()+Math.max(45000,maxActionWait+(maxLoads-1)*5000+5000);
+  const positionKey=String(args.cursorKey||args.query||location.href);
+  const samePositionKey=searchPositionKey===positionKey;
+  const priorCursor='cursor' in args?args.cursor:(samePositionKey?searchProgress?.cursor:null);
+  if(!samePositionKey){
+   searchPositionKey=positionKey;
+   searchPositionRestored=false;
+  }
+  searchStaleLoads=priorCursor?.url===location.href?Math.max(0,Number(priorCursor.staleLoads)||0):0;
+  searchProgress={data:[],collected:0,target,loads,cancelled:false,stopReason:'',successfulLoads,failedLoads,steps};
+  receipt('read','started',{query:args.query,target,adapterVersion});
   // Save where the DOM actually is. A requested but clamped scroll position
   // must never be persisted as though it had been reached.
   const cursor=()=>({url:location.href,scrollTop:Math.max(0,Number(searchContainer().scrollTop)||0),tailIds,staleLoads:searchStaleLoads});
-  const read=()=>{const rows=cards();tailIds=rows.slice(-12).map(j=>j.externalId);for(const job of rows){observed.add(job.externalId);if(!excluded.has(job.externalId)&&found.size<target)found.set(job.externalId,job);}Object.assign(searchProgress,{data:[...found.values()],collected:found.size,loads,cursor:cursor()});};
+  const read=()=>{const refs=cardRefs();lastCard=refs.at(-1)?.card;tailIds=refs.slice(-12).map(ref=>ref.externalId);for(const ref of refs){observedCards++;if(observed.has(ref.externalId))repeatedScans++;if(excluded.has(ref.externalId))duplicateIds.add(ref.externalId);observed.add(ref.externalId);let job=observedJobs.get(ref.externalId);if(!job?.company){job=cardData(ref);if(job)observedJobs.set(job.externalId,job);}if(excluded.has(ref.externalId)||found.has(ref.externalId)||found.size>=target)continue;if(job)found.set(job.externalId,job);}Object.assign(searchProgress,{data:[...found.values()],observedData:[...observedJobs.values()],collected:found.size,loads,cursor:cursor(),observed:observedCards,uniqueObserved:observed.size,recognizedCards:observedJobs.size,unreadableCards:Math.max(0,observed.size-observedJobs.size),duplicates:duplicateIds.size,repeatedScans,scrollTopBefore,scrollTopAfter});};
+  const moveScroll=(container,top)=>{const beforeTop=Number(container.scrollTop)||0;container.scrollTop=top;const afterTop=Number(container.scrollTop)||0;if(afterTop!==beforeTop)container.dispatchEvent(new Event('scroll',{bubbles:true}));return afterTop;};
   const checkRead=()=>{guard();foreground();if(searchProgress.cancelled)throw Object.assign(new Error('岗位收集已暂停，已读取的岗位保留'),{code:'READ_PAUSED'});};
   checkRead();
-  const settle=async before=>{for(let i=0;i<20;i++){checkRead();read();if(JSON.stringify(tailIds)!==before)return;await sleep(250);}checkRead();};
+  const settle=async (before,polls=20)=>{for(let i=0;i<polls;i++){checkRead();read();if(JSON.stringify(tailIds)!==before)return;await sleep(250);}checkRead();};
+  const afterScroll=async (container,oldTop,before,beforeObserved,beforeFound)=>{
+   const movingWithinList=()=>container.scrollTop>oldTop&&canScrollMore(container);
+   // Crossing mounted cards rarely changes the DOM. Save the full lazy-load
+   // wait for the bottom or a scroll that did not move.
+   scrollTopBefore=oldTop;loads++;await settle(before,movingWithinList()?2:20);read();
+   const loadedNew=found.size>beforeFound||observed.size>beforeObserved;
+   if(loadedNew)successfulLoads++;else failedLoads++;
+   searchStaleLoads=loadedNew||movingWithinList()?0:searchStaleLoads+1;
+   // A real viewport pinned at the same bottom cannot trigger more loading
+   // by repeatedly assigning the same position. Keep this distinct from exhaustion.
+   const pinned=container.clientHeight>0&&container.scrollHeight>0&&!canScrollMore(container)&&Math.abs(container.scrollTop-oldTop)<1;
+   stationaryBottomLoads=!loadedNew&&pinned&&JSON.stringify(tailIds)===before?stationaryBottomLoads+1:0;
+   scrollTopAfter=Number(container.scrollTop)||0;
+   Object.assign(searchProgress,{successfulLoads,failedLoads,cursor:cursor(),observed:observedCards,uniqueObserved:observed.size,duplicates:duplicateIds.size,repeatedScans,scrollTopBefore,scrollTopAfter});
+   // BOSS does not expose a reliable end-of-list marker on every result page.
+   // When the viewport is pinned at the bottom and no new card arrived, move
+   // up once and return to the bottom before deciding that this query is done.
+   // This catches lazy-load handlers that only fire after the scroll position
+   // changes. The retry is one paced action so it remains part of the normal
+   // access budget and is visible in the batch receipt.
+   if(!loadedNew&&!movingWithinList()&&!canScrollMore(container)){
+    const retryFrom=Number(container.scrollTop)||0;
+    const retreat=Math.max(1,Math.floor((container.clientHeight||window.innerHeight||600)*.55));
+    const retryTop=Math.max(0,retryFrom-retreat);
+    if(retryTop<retryFrom){
+     const retryBefore=JSON.stringify(tailIds),retryObserved=observed.size,retryFound=found.size;
+     receipt('bottom_retry','started',{from:retryFrom,to:retryTop});await pacedStep(args);checkRead();moveScroll(container,retryTop);await sleep(300);checkRead();
+     const maxTop=Math.max(retryFrom,Number(container.scrollHeight||0)-Number(container.clientHeight||0));
+     moveScroll(container,Math.min(maxTop,Math.max(retryFrom,retryTop+scrollDistance(container))));
+     await settle(retryBefore,20);read();loads++;
+     const retryLoaded=found.size>retryFound||observed.size>retryObserved;
+     if(retryLoaded)successfulLoads++;else failedLoads++;
+     scrollTopAfter=Number(container.scrollTop)||0;
+     bottomRetry={attempted:true,from:retryFrom,to:scrollTopAfter,loadedNew:retryLoaded};
+     receipt('bottom_retry','completed',bottomRetry);
+     searchStaleLoads=retryLoaded?0:searchStaleLoads+1;
+     Object.assign(searchProgress,{successfulLoads,failedLoads,cursor:cursor(),observed:observedCards,uniqueObserved:observed.size,duplicates:duplicateIds.size,repeatedScans,scrollTopBefore,scrollTopAfter});
+     if(!retryLoaded&&!canScrollMore(container)&&!nextPage())return {noMore:true,retry:bottomRetry};
+    }
+   }
+   return {noMore:false,retry:bottomRetry};
+  };
   read();
+  if(canScrollMore(searchContainer())||(tailIds.length&&JSON.stringify(priorCursor?.tailIds)!==JSON.stringify(tailIds)))searchStaleLoads=0;
   if(found.size<target&&!searchPositionRestored&&maxLoads>1){
    const top=Number(args.cursor?.scrollTop)||0;
    if(top>Number(searchContainer().scrollTop||0)){
-    const container=searchContainer(),before=JSON.stringify(tailIds);
-    await pacedStep(args);checkRead();
-    // Never jump to a distant saved offset: that can trigger a burst of lazy
-    // loads. Restore gradually under the same one-action budget as new reads.
-    container.scrollTop=Math.min(top,container.scrollTop+scrollDistance(container));
-    loads++;await settle(before);read();
+    const container=searchContainer(),before=JSON.stringify(tailIds),beforeFound=found.size,beforeObserved=observed.size;
+    await pacedStep(args);checkRead();read();
+    if(found.size<target){
+     const oldTop=container.scrollTop;
+     receipt('restore_scroll','started',{from:oldTop,target:top});
+     moveScroll(container,Math.min(top,Math.max(oldTop+scrollDistance(container),mountedListTop(container,lastCard))));
+     await afterScroll(container,oldTop,before,beforeObserved,beforeFound);
+     receipt('restore_scroll','completed');
+    }
    }
-   searchPositionRestored=true;
   }
+  searchPositionRestored=true;
   for(let step=0;step<maxLoads*3;step++){
    checkRead();
    read();
    if(found.size>=target){stopReason='target_reached';break;}
    if(searchEmpty()&&!observed.size){stopReason='no_more_results';break;}
+   if(!canScrollMore(searchContainer())&&searchEnd()&&!nextPage()){stopReason='no_more_results';break;}
+   if(searchStaleLoads>=actionLimit&&!canScrollMore(searchContainer())&&!nextPage()){stopReason='loading_stalled';break;}
    if(loads>=maxLoads||Date.now()+stepDelay(args)>deadline){stopReason='load_limit';break;}
-   // Carry stalled scrolls across batches. Otherwise a 45-second chunk can
-   // expire before pagination and start the same failed scroll loop again.
-   const before=JSON.stringify(tailIds),beforeObserved=observed.size;
-   if(searchStaleLoads>=2){
-    const next=nextPage();
-    if(!next){stopReason='loading_stalled';break;}
-    await pacedStep(args);checkRead();next.click();loads++;await settle(before);read();
+   const observedBeforeWait=observed.size;
+   receipt('load_wait','started');await pacedStep(args);checkRead();read();
+   receipt('load_wait','completed');
+   if(observed.size>observedBeforeWait){searchStaleLoads=0;stationaryBottomLoads=0;continue;}
+   if(found.size>=target){stopReason='target_reached';break;}
+   if(searchEmpty()&&!observed.size){stopReason='no_more_results';break;}
+   const container=searchContainer();
+   const atBottom=!canScrollMore(container),next=atBottom?nextPage():null;
+   if(atBottom&&!next&&searchEnd()){stopReason='no_more_results';break;}
+   const before=JSON.stringify(tailIds),beforeObserved=observed.size,beforeFound=found.size;
+   if(next&&searchStaleLoads>=1){
+    receipt('next_page','started');next.click();loads++;await settle(before);read();receipt('next_page','completed',{loadedNew:observed.size>beforeObserved});
+    if(found.size>beforeFound||observed.size>beforeObserved)successfulLoads++;else failedLoads++;
     if(JSON.stringify(tailIds)===before&&observed.size===beforeObserved){stopReason='loading_stalled';break;}
-    searchStaleLoads=0;
+    searchStaleLoads=0;stationaryBottomLoads=0;
     continue;
    }
-   const container=searchContainer(),beforeTop=container.scrollTop;
-   await pacedStep(args);checkRead();scrollList();loads++;await settle(before);read();
-   // Crossing an already mounted viewport is normal; only an unchanged
-   // bottom/no-scroll result counts as a stalled data load.
-   const atEnd=container.scrollTop+container.clientHeight>=container.scrollHeight-8||container.scrollTop===beforeTop;
-   searchStaleLoads=JSON.stringify(tailIds)!==before||observed.size>beforeObserved||!atEnd?0:searchStaleLoads+1;
+   const oldTop=container.scrollTop;
+   receipt('scroll','started',{from:oldTop});
+   moveScroll(container,Math.max(oldTop+scrollDistance(container),mountedListTop(container,lastCard)));
+   const batch=await afterScroll(container,oldTop,before,beforeObserved,beforeFound);
+   receipt('scroll','completed',{from:oldTop,to:container.scrollTop,loadedNew:observed.size>beforeObserved,newCards:found.size-beforeFound});
+   if(batch?.noMore){stopReason='no_more_results';break;}
   }
   read();searchProgress.stopReason=stopReason||(found.size>=target?'target_reached':'load_limit');
   if(!found.size&&(!args.allowEmpty||(!observed.size&&!searchEmpty())))throw new Error('未识别到新的岗位列表，请确认搜索结果、登录状态与页面结构');
-  return{ok:true,data:[...found.values()],message:`已读取 ${found.size} 个岗位列表项`,meta:{stopReason:searchProgress.stopReason,target,loads,loadActions:loads-1,observed:observed.size,duplicateCount:[...observed].filter(id=>excluded.has(id)).length,cursor:cursor()}};
+  searchProgress.successfulLoads=successfulLoads;searchProgress.failedLoads=failedLoads;
+  receipt('read','completed',{stopReason:searchProgress.stopReason,successfulLoads,failedLoads});
+  return{ok:true,data:[...found.values()],observedData:[...observedJobs.values()],message:`已读取 ${found.size} 个岗位列表项`,meta:{steps,adapterVersion,stopReason:searchProgress.stopReason,target,loads,loadActions:loads-1,successfulLoads,failedLoads,observed:observedCards,uniqueObserved:observed.size,recognizedCards:observedJobs.size,unreadableCards:Math.max(0,observed.size-observedJobs.size),duplicateCount:duplicateIds.size,repeatedScanCount:repeatedScans,newCards:found.size,scrollTopBefore,scrollTopAfter,bottomRetry,endEvidence:searchProgress.stopReason==='no_more_results'?(bottomRetry?.loadedNew===false?'bottom_retry_no_new':'page_marker_or_empty'):undefined,cursor:cursor()}};
  }
  async function detail(args){detailContext(args);for(let i=0;i<15;i++){if(document.querySelector('.job-sec-text,.job-detail-section,.job-detail-description'))break;await sleep(400);}detailContext(args);const title=pick(document,['.job-name h1','.name h1','.job-banner h1','h1']);const description=pickParagraph(document,['.job-sec-text','.job-detail-description','.job-detail-section']);if(!title||!description)throw new Error('无法识别完整 JD，请核对详情页');return{ok:true,data:{title,description,company:pick(document,['.sider-company .company-info .name','.sider-company .company-info a[href*="/gongsi/"]','.sider-company .company-info','.business-info-box .company-name span','.business-info .company-name span','.job-banner .company-name']),salaryText:salaryDigits(pick(document,['.job-banner .salary','.job-name .salary','.salary'])),city:pick(document,['.job-area-wrapper .text','.job-area-wrapper','.job-banner .text-city','.job-banner .text-desc']),recruiter:pick(document,['.job-boss-info .name','.boss-info .name']),recruiterId:document.querySelector('[data-boss-id]')?.dataset.bossId||''},message:'已读取完整 JD'};}
  function matches(value,expected){return expected&&value.includes(expected.replace(/[·｜|].*$/,''));}
@@ -426,5 +511,5 @@
  }
  async function resume(args){guard();const scope=chatScope(args);if(!scope)throw new Error('无法核实附件的目标会话，请打开对应公司和岗位的聊天');const inputs=[...scope.querySelectorAll('input[type="file"]')].filter(e=>!e.accept||e.accept.includes('pdf')||e.accept.includes('*'));if(inputs.length!==1)throw new Error('未找到唯一的会话附件上传入口，请手动投递已生成的 PDF');const bytes=Uint8Array.from(atob(args.base64),c=>c.charCodeAt(0)),file=new File([bytes],args.filename,{type:'application/pdf'}),transfer=new DataTransfer();transfer.items.add(file);inputs[0].files=transfer.files;sideEffect=true;inputs[0].dispatchEvent(new Event('change',{bubbles:true}));await sleep(1500);guard();const dialog=[...document.querySelectorAll('[role="dialog"],.dialog-wrap,.upload-dialog')].find(e=>visible(e)&&text(e).includes(args.filename));if(dialog){const confirm=[...dialog.querySelectorAll('button,a')].find(e=>visible(e)&&/^(发送|确定发送)$/.test(text(e)));if(!confirm)return{ok:false,uncertain:true,message:'附件已选择，但未能确认上传弹窗的发送操作，请手动核对'};confirm.click();}
  for(let i=0;i<20;i++){await sleep(400);guard();const sent=[...scope.querySelectorAll('.item-my,.message-item--right,[data-role="candidate"]')].some(e=>text(e).includes(args.filename));if(sent)return{ok:true,message:`已核实附件 ${args.filename} 的会话发送记录`};}return{ok:false,uncertain:true,message:'附件上传已触发，发送结果待核实，不会自动重试'};}
- window.FKJOBPage={version:'0.26',get searchProgress(){return searchProgress;},async execute(action,args){if(action==='session'){const result=session();const limit=communicationLimit();if(limit)result.data.contactLimit=limit;const quota=communicationQuota();if(quota)result.data.communicationQuota=quota;return result;}const write=['greet','greet_open','greet_continue','greet_finish','resume'].includes(action);if(write){sideEffect=false;sendAttempted=false;}try{guard();if(args?._accountId&&accountId()!==args._accountId)throw Object.assign(new Error('BOSS 账号已变化或尚未核实，已停止发送；请重新检测账号后选择联系'),{code:'BOSS_ACCOUNT_CHANGED'});if(action.startsWith('greet')&&action!=='greet_recheck')checkContactLimit();if(action==='contact_limit')return{ok:true,data:communicationLimit(),communicationQuota:communicationQuota()};if(action==='communication_quota')return{ok:true,data:communicationQuota()};if(action==='quota'){const remaining=communicationQuota()?.remaining;return{ok:true,data:remaining==null?null:Math.min(150,remaining)};}if(action==='search_empty')return{ok:true,data:searchEmpty()};if(action==='search')return await search(args);if(action==='detail')return await detail(args);if(action==='greet_recheck')return await greetRecheck(args);if(action==='greet_status')return greetStatus(args);if(action==='greet_prepare')return greetPrepare(args);if(action==='greet_open')return greetOpen(args);if(action==='greet_continue')return greetContinue(args);if(action==='greet_finish')return await greetFinish(args);if(action==='greet')return await greet(args);if(action==='messages')return await messages(args);if(action==='resume')return await resume(args);throw new Error('未知操作');}catch(error){return{ok:false,uncertain:write&&(error.code==='BOSS_CONTACT_LIMIT'?sendAttempted:sideEffect),message:error.message,code:error.code||'ADAPTER_MISMATCH',...(error.meta?{meta:error.meta}:{})};}}};
+ window.FKJOBPage={version:adapterVersion,get searchProgress(){return searchProgress;},async execute(action,args){if(action==='session'){const result=session();const limit=communicationLimit();if(limit)result.data.contactLimit=limit;const quota=communicationQuota();if(quota)result.data.communicationQuota=quota;return result;}const write=['greet','greet_open','greet_continue','greet_finish','resume'].includes(action);if(write){sideEffect=false;sendAttempted=false;}try{guard();if(args?._accountId&&accountId()!==args._accountId)throw Object.assign(new Error('BOSS 账号已变化或尚未核实，已停止发送；请重新检测账号后选择联系'),{code:'BOSS_ACCOUNT_CHANGED'});if(action.startsWith('greet')&&action!=='greet_recheck')checkContactLimit();if(action==='contact_limit')return{ok:true,data:communicationLimit(),communicationQuota:communicationQuota()};if(action==='communication_quota')return{ok:true,data:communicationQuota()};if(action==='quota'){const remaining=communicationQuota()?.remaining;return{ok:true,data:remaining==null?null:Math.min(150,remaining)};}if(action==='search_empty')return{ok:true,data:searchEmpty()};if(action==='search')return await search(args);if(action==='detail')return await detail(args);if(action==='greet_recheck')return await greetRecheck(args);if(action==='greet_status')return greetStatus(args);if(action==='greet_prepare')return greetPrepare(args);if(action==='greet_open')return greetOpen(args);if(action==='greet_continue')return greetContinue(args);if(action==='greet_finish')return await greetFinish(args);if(action==='greet')return await greet(args);if(action==='messages')return await messages(args);if(action==='resume')return await resume(args);throw new Error('未知操作');}catch(error){return{ok:false,uncertain:write&&(error.code==='BOSS_CONTACT_LIMIT'?sendAttempted:sideEffect),message:error.message,code:error.code||'ADAPTER_MISMATCH',...(error.meta?{meta:error.meta}:{})};}}};
 })();

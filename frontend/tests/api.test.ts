@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
 import { api, ApiError, contactable, greetingReady } from '../src/lib/api';
 afterEach(() => vi.unstubAllGlobals());
 describe('actions', () => {

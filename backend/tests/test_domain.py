@@ -9,8 +9,6 @@ from app.domain.profile import load_profile
 from app.domain.resume import build_resume
 from app.domain.schemas import Criteria
 
-ROOT = Path("/Users/xiaohuanghua/Documents/hhh/2026/resume/misc/reports/resume-memect")
-
 
 @pytest.mark.parametrize(
     ("text", "expected"),
@@ -41,9 +39,9 @@ def test_profile_missing_sources_never_fabricates(tmp_path):
         build_resume(demo_jobs("run")[0], p, [])
 
 
-def test_evidence_ranking_and_html_escape():
-    p = load_profile(ROOT)
-    registered = set(json.loads((ROOT / "project-ownership.json").read_text())["reports"])
+def test_evidence_ranking_and_html_escape(sample_reports):
+    p = load_profile(sample_reports)
+    registered = set(json.loads((sample_reports / "project-ownership.json").read_text())["reports"])
     assert {f["reportFile"] for f in p["facts"] if f.get("reportFile")} == registered
     assert len(p["facts"]) == len({f["id"] for f in p["facts"]})
     assert all(
@@ -61,8 +59,8 @@ def test_evidence_ranking_and_html_escape():
     assert "<script>" not in html and "&lt;script&gt;" in html
 
 
-def test_unknown_salary_and_short_jd_excluded():
-    p = load_profile(ROOT)
+def test_unknown_salary_and_short_jd_excluded(sample_reports):
+    p = load_profile(sample_reports)
     job = demo_jobs("r")[0]
     job["salaryText"] = "面议"
     assert not rank(job, Criteria(), p)["eligible"]
@@ -88,8 +86,8 @@ def test_mode_ids_isolated():
     assert job_id("boss", "1", "demo") != job_id("boss", "1", "live")
 
 
-def test_required_missing_stack_stays_out_of_automatic_contacts():
-    p = load_profile(ROOT)
+def test_required_missing_stack_stays_out_of_automatic_contacts(sample_reports):
+    p = load_profile(sample_reports)
     job = demo_jobs("r")[7]
     match = rank(job, Criteria(roles=["全栈工程师"]), p)
     assert not match["eligible"]
@@ -107,7 +105,7 @@ def test_required_missing_stack_stays_out_of_automatic_contacts():
     ],
 )
 async def test_development_keyword_does_not_turn_sales_teaching_or_recruiting_into_engineering(
-    title,
+    title, sample_reports
 ):
     from app.domain.matching import search_filter
 
@@ -115,10 +113,10 @@ async def test_development_keyword_does_not_turn_sales_teaching_or_recruiting_in
     job["title"] = title
     criteria = Criteria(roles=["前端工程师", "全栈工程师", "AI应用工程师"])
     assert not search_filter(job, criteria)
-    assert not rank(job, criteria, load_profile(ROOT))["eligible"]
+    assert not rank(job, criteria, load_profile(sample_reports))["eligible"]
 
 
-def test_full_jd_rejects_misleading_developer_title_with_course_sales_duties():
+def test_full_jd_rejects_misleading_developer_title_with_course_sales_duties(sample_reports):
     from app.domain.matching import search_filter
 
     job = demo_jobs("r")[0]
@@ -128,13 +126,15 @@ def test_full_jd_rejects_misleading_developer_title_with_course_sales_duties():
         * 3
     )
     assert not search_filter(job, Criteria(), full=True)
-    assert not rank(job, Criteria(), load_profile(ROOT))["eligible"]
+    assert not rank(job, Criteria(), load_profile(sample_reports))["eligible"]
 
 
 @pytest.mark.parametrize(
     "title", ["前端开发工程师（教育平台）", "销售管理系统前端开发", "全栈开发工程师（课程产品）"]
 )
-def test_real_developers_building_education_or_sales_software_remain_eligible(title):
+def test_real_developers_building_education_or_sales_software_remain_eligible(
+    title, sample_reports
+):
     from app.domain.matching import search_filter
 
     job = demo_jobs("r")[0]
@@ -145,7 +145,7 @@ def test_real_developers_building_education_or_sales_software_remain_eligible(ti
     )
     criteria = Criteria(roles=["前端工程师", "全栈工程师"])
     assert search_filter(job, criteria, full=True)
-    assert rank(job, criteria, load_profile(ROOT))["eligible"]
+    assert rank(job, criteria, load_profile(sample_reports))["eligible"]
 
 
 @pytest.mark.parametrize(
@@ -158,7 +158,9 @@ def test_real_developers_building_education_or_sales_software_remain_eligible(ti
         "AI应用客服",
     ],
 )
-def test_front_office_sales_titles_are_not_development_jobs_even_with_technical_keywords(title):
+def test_front_office_sales_titles_are_not_development_jobs_even_with_technical_keywords(
+    title, sample_reports
+):
     from app.domain.matching import occupation_mismatch, search_filter
 
     job = demo_jobs("r")[0]
@@ -166,11 +168,11 @@ def test_front_office_sales_titles_are_not_development_jobs_even_with_technical_
     criteria = Criteria(roles=["前端工程师", "AI应用"])
     assert occupation_mismatch(job, criteria.roles)
     assert not search_filter(job, criteria)
-    assert not rank(job, criteria, load_profile(ROOT))["eligible"]
+    assert not rank(job, criteria, load_profile(sample_reports))["eligible"]
 
 
 @pytest.mark.parametrize("title", ["前端工程师", "前端"])
-def test_loan_sales_jd_cannot_pass_as_software_engineering(title):
+def test_loan_sales_jd_cannot_pass_as_software_engineering(title, sample_reports):
     from app.domain.matching import search_filter
 
     job = demo_jobs("r")[0]
@@ -181,14 +183,16 @@ def test_loan_sales_jd_cannot_pass_as_software_engineering(title):
         "业绩提成上不封顶。带薪培训，一对一教到你会，小白也能快速上手。"
     )
     assert not search_filter(job, Criteria(), full=True)
-    assert not rank(job, Criteria(), load_profile(ROOT))["eligible"]
+    assert not rank(job, Criteria(), load_profile(sample_reports))["eligible"]
 
 
 @pytest.mark.parametrize(
     "title",
     ["助贷系统前端开发工程师", "贷款平台全栈开发", "客户接待系统前端工程师"],
 )
-def test_engineers_building_loan_or_customer_service_software_are_not_excluded(title):
+def test_engineers_building_loan_or_customer_service_software_are_not_excluded(
+    title, sample_reports
+):
     from app.domain.matching import search_filter
 
     job = demo_jobs("r")[0]
@@ -200,7 +204,20 @@ def test_engineers_building_loan_or_customer_service_software_are_not_excluded(t
     )
     criteria = Criteria(roles=["前端工程师", "全栈工程师"])
     assert search_filter(job, criteria, full=True)
-    assert rank(job, criteria, load_profile(ROOT))["eligible"]
+    assert rank(job, criteria, load_profile(sample_reports))["eligible"]
+
+
+def test_company_size_facet_is_rechecked_when_card_exposes_its_range(sample_reports):
+    from app.domain.matching import search_filter
+
+    job = demo_jobs("r")[0]
+    criteria = Criteria(companySizeMin=500)
+    job["companySizeText"] = "100-499人"
+    assert not search_filter(job, criteria)
+    assert not rank(job, criteria, load_profile(sample_reports))["eligible"]
+    job["companySizeText"] = "500-999人"
+    assert search_filter(job, criteria)
+    assert rank(job, criteria, load_profile(sample_reports))["eligible"]
 
 
 @pytest.mark.parametrize(

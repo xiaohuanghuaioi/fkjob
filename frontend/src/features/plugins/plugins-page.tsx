@@ -1,14 +1,10 @@
 import { useState } from 'react';
+
+import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, ArrowUpRight, Check, Plus, Puzzle, Search } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+
 import { Badge } from '@/components/ui/badge';
-import { Separator } from '@/components/ui/separator';
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupInput,
-} from '@/components/ui/input-group';
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { Button } from '@/components/ui/button';
 import {
   Empty,
   EmptyContent,
@@ -17,10 +13,21 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from '@/components/ui/empty';
-import type { Dashboard } from '../../../shared/types';
-import type { Act } from '../agent/use-agent';
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@/components/ui/input-group';
+import { Separator } from '@/components/ui/separator';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { api } from '@/lib/api';
+
+import type { Dashboard } from '@shared/types';
+
 import { BossConnectionDialog } from './boss-connection';
+import { LiepinSetup } from './liepin-setup';
 import { plugins, type JobPlugin } from './registry';
+import type { Act } from '../agent/use-agent';
 
 function PluginIcon({ plugin }: { plugin: JobPlugin }) {
   return (
@@ -43,7 +50,7 @@ export function PluginsPage({
   streamConnected: boolean;
   pluginId: string | null;
   onSelect: (id?: string) => void;
-  onUse: (prompt?: string) => void;
+  onUse: (prompt: string | undefined, connector: 'boss' | 'liepin') => void;
   act: Act;
   pending: boolean;
 }) {
@@ -51,14 +58,31 @@ export function PluginsPage({
   const [filter, setFilter] = useState('all');
   const [connectOpen, setConnectOpen] = useState(false);
   const plugin = plugins.find(p => p.id === pluginId);
-  const connected = data.bridge.connected;
+  const { connected } = data.bridge;
   const accessPaused = !!data.bridge.accessGuard?.active;
+  const liepin = useQuery({
+    queryKey: ['liepin-connection'],
+    queryFn: ({ signal }) =>
+      api<{ status: string; connected: boolean; message: string }>(
+        '/connectors/liepin',
+        undefined,
+        'GET',
+        signal,
+      ),
+    refetchInterval: pluginId === 'liepin' ? 3000 : false,
+  });
+  const liepinConnected = !!liepin.data?.connected;
+  const connectLiepin = async () => {
+    onSelect('liepin');
+    await act('/connectors/liepin/connect');
+    await liepin.refetch();
+  };
   const found = plugins.filter(
     p =>
       `${p.name} ${p.summary} ${p.keywords}`
         .toLowerCase()
         .includes(search.trim().toLowerCase()) &&
-      (filter === 'all' || (p.id === 'boss' && connected)),
+      (filter === 'all' || (p.id === 'boss' ? connected : liepinConnected)),
   );
   const beginConnection = () => {
     onSelect('boss');
@@ -87,29 +111,74 @@ export function PluginsPage({
                 <div className="plugin-badges">
                   <Badge variant="secondary">浏览器连接</Badge>
                   <Badge variant="outline">
-                    {accessPaused ? '访问已暂停' : connected ? '已连接' : '未连接'}
+                    {plugin.id === 'boss'
+                      ? accessPaused
+                        ? '访问已暂停'
+                        : connected
+                          ? '已连接'
+                          : '未连接'
+                      : liepinConnected
+                        ? '已连接'
+                        : liepin.data?.status === 'waiting_login'
+                          ? '等待登录'
+                          : '未就绪'}
                   </Badge>
                 </div>
               </div>
-              <div className="plugin-hero-actions">
-                <Button
-                  onClick={() => (connected ? onUse() : beginConnection())}
-                  disabled={pending}
-                >
-                  {accessPaused
-                    ? '查看暂停原因'
-                    : connected
-                      ? '在对话中使用'
-                      : '一键连接'}
-                </Button>
-                {connected && (
-                  <Button variant="outline" onClick={() => setConnectOpen(true)}>
-                    管理连接
+              {plugin.id === 'boss' ? (
+                <div className="plugin-hero-actions">
+                  <Button
+                    onClick={() =>
+                      connected ? onUse(undefined, 'boss') : beginConnection()
+                    }
+                    disabled={pending}
+                  >
+                    {accessPaused
+                      ? '查看暂停原因'
+                      : connected
+                        ? '在对话中使用'
+                        : '一键连接'}
                   </Button>
-                )}
-              </div>
+                  {connected ? (
+                    <Button variant="outline" onClick={() => setConnectOpen(true)}>
+                      管理连接
+                    </Button>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="plugin-hero-actions">
+                  <Button
+                    onClick={() =>
+                      liepinConnected
+                        ? onUse(plugin.prompts[0], 'liepin')
+                        : void connectLiepin()
+                    }
+                    disabled={pending}
+                  >
+                    {liepinConnected
+                      ? '在对话中使用'
+                      : liepin.data?.status === 'disconnected' || !liepin.data
+                        ? '一键连接'
+                        : '打开猎聘窗口'}
+                  </Button>
+                  {liepinConnected ? (
+                    <Button
+                      variant="outline"
+                      disabled={pending}
+                      onClick={() => void connectLiepin()}
+                    >
+                      打开猎聘窗口
+                    </Button>
+                  ) : null}
+                </div>
+              )}
             </section>
-            {plugin.prompts.length > 0 && (
+            {plugin.id === 'liepin' ? (
+              <p className="muted-note" role="status">
+                {liepin.data?.message}
+              </p>
+            ) : null}
+            {plugin.prompts.length > 0 ? (
               <section className="plugin-prompts" aria-label="试着这样问">
                 <h2>试着这样问</h2>
                 <div className="plugin-prompts-grid">
@@ -117,7 +186,7 @@ export function PluginsPage({
                     <button
                       className="plugin-prompt"
                       key={example}
-                      onClick={() => onUse(example)}
+                      onClick={() => onUse(example, plugin.id)}
                     >
                       <Puzzle aria-hidden="true" />
                       <span>{example}</span>
@@ -127,7 +196,7 @@ export function PluginsPage({
                 </div>
                 <p className="muted-note">点击后填入对话，你可以修改后再发送。</p>
               </section>
-            )}
+            ) : null}
             <Separator />
             <div className="plugin-details-grid">
               <section className="plugin-about">
@@ -143,10 +212,12 @@ export function PluginsPage({
                     </div>
                   </div>
                 ))}
-                <p className="muted-note">
-                  点击连接会打开专用的 BOSS
-                  浏览器窗口，首次登录后会记住登录状态。发送招呼与投递简历需要开启发送权限，并由你在对话中发起。
-                </p>
+                {plugin.id === 'boss' ? (
+                  <p className="muted-note">
+                    点击连接会打开专用的 BOSS
+                    浏览器窗口，首次登录后会记住登录状态。发送招呼与投递简历需要开启发送权限，并由你在对话中发起。
+                  </p>
+                ) : null}
               </section>
               <section className="plugin-info">
                 <h2>插件信息</h2>
@@ -174,13 +245,19 @@ export function PluginsPage({
                   </div>
                 </dl>
                 <p className="muted-note">由本项目提供的平台适配，非平台官方插件。</p>
-                {plugin.kind === 'browser' && (
+                {plugin.id === 'boss' ? (
                   <p className="muted-note">
                     浏览器适配还需要用你的登录账号完成实站验证。
                   </p>
-                )}
+                ) : null}
               </section>
             </div>
+            {plugin.id === 'liepin' ? (
+              <details className="muted-note">
+                <summary>从 Chrome 扩展手动导入</summary>
+                <LiepinSetup />
+              </details>
+            ) : null}
           </>
         ) : (
           <>
@@ -232,12 +309,12 @@ export function PluginsPage({
                         <span className="plugin-row-body">
                           <span className="plugin-row-name">
                             {p.name}
-                            {p.id === 'boss' && connected && (
+                            {(p.id === 'boss' ? connected : liepinConnected) ? (
                               <Badge variant="secondary">已连接</Badge>
-                            )}
-                            {p.id === 'boss' && accessPaused && (
+                            ) : null}
+                            {p.id === 'boss' && accessPaused ? (
                               <Badge variant="outline">访问已暂停</Badge>
-                            )}
+                            ) : null}
                           </span>
                           <span className="plugin-row-description">{p.summary}</span>
                         </span>
@@ -245,12 +322,24 @@ export function PluginsPage({
                       <Button
                         variant="ghost"
                         size="icon"
-                        aria-label={`${connected || accessPaused ? '管理' : '连接'} ${p.name}`}
+                        aria-label={
+                          p.id === 'boss'
+                            ? `${connected || accessPaused ? '管理' : '连接'} ${p.name}`
+                            : `${liepinConnected ? '查看' : '连接'} ${p.name}`
+                        }
                         onClick={() =>
-                          p.id === 'boss' ? beginConnection() : onSelect(p.id)
+                          p.id === 'boss'
+                            ? beginConnection()
+                            : liepinConnected
+                              ? onSelect(p.id)
+                              : void connectLiepin()
                         }
                       >
-                        {p.id === 'boss' && connected ? <Check /> : <Plus />}
+                        {(p.id === 'boss' ? connected : liepinConnected) ? (
+                          <Check />
+                        ) : (
+                          <Plus />
+                        )}
                       </Button>
                     </article>
                   ))}
@@ -296,7 +385,7 @@ export function PluginsPage({
         pending={pending}
         onUse={() => {
           setConnectOpen(false);
-          onUse();
+          onUse(undefined, 'boss');
         }}
       />
     </div>

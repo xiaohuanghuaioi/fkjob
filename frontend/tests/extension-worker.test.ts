@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+
 import { expect, it, vi } from 'vitest';
 
 const source = readFileSync(
@@ -52,12 +53,10 @@ it('does not claim or execute a command while the connected tab is inactive', as
   const update = vi.fn();
   const executeScript = vi.fn();
   const listener = { addListener: vi.fn() };
-  const fetch = vi
-    .fn()
-    .mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ pacing: { waitSeconds: 0 } }),
-    });
+  const fetch = vi.fn().mockResolvedValue({
+    ok: true,
+    json: () => Promise.resolve({ pacing: { waitSeconds: 0 } }),
+  });
   const runTick = runInNewContext(source + '\ntick;', {
     chrome: {
       storage: {
@@ -67,12 +66,10 @@ it('does not claim or execute a command while the connected tab is inactive', as
         },
       },
       tabs: {
-        get: vi
-          .fn()
-          .mockResolvedValue({
-            url: 'https://www.zhipin.com/web/geek/jobs',
-            active: false,
-          }),
+        get: vi.fn().mockResolvedValue({
+          url: 'https://www.zhipin.com/web/geek/jobs',
+          active: false,
+        }),
         update,
       },
       scripting: { executeScript },
@@ -166,7 +163,7 @@ it('rests locally without touching BOSS or revoking send permission, then contin
 });
 
 it.each([false, true])(
-  'only reads mounted cards after a new navigation (%s) and reuses the tab afterwards',
+  'continues paced list loading after a new navigation (%s) and reuses the tab afterwards',
   async needsNavigation => {
     let currentUrl = needsNavigation
       ? 'https://www.zhipin.com/shanghai/'
@@ -234,9 +231,7 @@ it.each([false, true])(
       ([details]) => details.args?.[0] === 'search',
     );
     expect(reads).toHaveLength(2);
-    expect(reads[0][0].args?.[1]).toMatchObject(
-      needsNavigation ? { maxPages: 1 } : { maxJobs: 150 },
-    );
+    expect(reads[0][0].args?.[1]).toMatchObject({ maxJobs: 150 });
     expect(reads[1][0].args?.[1]).not.toHaveProperty('maxPages');
     expect(storage.set).not.toHaveBeenCalledWith(
       expect.objectContaining({ armed: false }),

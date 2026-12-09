@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+
 import { ArrowUp, Puzzle, Square, ChevronDown } from 'lucide-react';
+
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import {
   InputGroup,
   InputGroupAddon,
   InputGroupButton,
   InputGroupTextarea,
 } from '@/components/ui/input-group';
-import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
-import type { Mode, Task } from '../../../shared/types';
+
+import type { Mode, Task, SearchReview } from '@shared/types';
+
+import { SearchBatchReview } from './search-review';
+import type { Act } from './use-agent';
+import { plugins } from '../plugins/registry';
 
 export function AgentComposer({
   compact = false,
@@ -23,6 +30,9 @@ export function AgentComposer({
   hasKey,
   model,
   bossConnected,
+  connector,
+  searchReview,
+  act,
 }: {
   compact?: boolean;
   prompt: string;
@@ -37,12 +47,18 @@ export function AgentComposer({
   hasKey?: boolean;
   model?: string;
   bossConnected?: boolean;
+  connector?: 'boss' | 'liepin';
+  searchReview?: SearchReview;
+  act: Act;
 }) {
   const [expanded, setExpanded] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const previousTextLeft = useRef<number | null>(null);
   const textAnimation = useRef<Animation | null>(null);
   const running = task?.status === 'in_progress' || task?.status === 'queued';
+  const pluginLabel =
+    plugins.find(plugin => plugin.id === connector)?.name ||
+    (mode === 'live' && bossConnected ? 'BOSS 直聘' : '插件');
 
   const resizePrompt = useCallback((textarea: HTMLTextAreaElement) => {
     const surface = textarea.closest<HTMLElement>('.composer-home');
@@ -131,7 +147,7 @@ export function AgentComposer({
     const textarea = textareaRef.current;
     if (!textarea) return;
     resizePrompt(textarea);
-  }, [compact, prompt, resizePrompt, mode, bossConnected, hasKey, model]);
+  }, [compact, prompt, resizePrompt, pluginLabel, hasKey, model]);
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
@@ -173,91 +189,99 @@ export function AgentComposer({
     ? `composer-surface composer-home${expanded ? ' composer-home-expanded' : ''}`
     : 'composer-surface';
   return (
-    <form
-      className="agent-composer"
-      onSubmit={e => {
-        e.preventDefault();
-        onSend();
-      }}
-    >
-      <FieldGroup>
-        <Field>
-          <FieldLabel htmlFor="agent-prompt" className="sr-only">
-            求职需求
-          </FieldLabel>
-          <InputGroup className={surfaceClass}>
-            {compact && (
-              <InputGroupAddon
-                align="inline-start"
-                className="composer-tools composer-leading"
-              >
-                <InputGroupButton onClick={onPlugins} aria-label="选择插件">
-                  <Puzzle data-icon="inline-start" />
-                  {mode === 'live' && bossConnected ? 'BOSS 直聘' : '插件'}
-                </InputGroupButton>
-              </InputGroupAddon>
-            )}
-            <InputGroupTextarea
-              id="agent-prompt"
-              ref={textareaRef}
-              placeholder={
-                compact
-                  ? '描述你要找的工作，或询问投递情况…'
-                  : '继续找工作，或询问进度、投递情况…'
-              }
-              value={prompt}
-              onChange={e => setPrompt(e.target.value)}
-              rows={compact ? 1 : 3}
-              maxLength={3000}
-              onKeyDown={e => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  if (!pending && prompt.trim().length >= 2) onSend();
-                }
-              }}
-            />
-            <InputGroupAddon
-              align={compact ? 'inline-end' : 'block-end'}
-              className="composer-tools composer-actions"
-            >
-              {!compact && (
-                <>
+    <div className="agent-composer-wrap">
+      {searchReview ? (
+        <SearchBatchReview
+          key={searchReview.id}
+          review={searchReview}
+          act={act}
+          pending={pending}
+        />
+      ) : null}
+      <form
+        className="agent-composer"
+        onSubmit={e => {
+          e.preventDefault();
+          onSend();
+        }}
+      >
+        <FieldGroup>
+          <Field>
+            <FieldLabel htmlFor="agent-prompt" className="sr-only">
+              求职需求
+            </FieldLabel>
+            <InputGroup className={surfaceClass}>
+              {compact ? (
+                <InputGroupAddon
+                  align="inline-start"
+                  className="composer-tools composer-leading"
+                >
                   <InputGroupButton onClick={onPlugins} aria-label="选择插件">
                     <Puzzle data-icon="inline-start" />
-                    {mode === 'live' && bossConnected ? 'BOSS 直聘' : '插件'}
+                    {pluginLabel}
                   </InputGroupButton>
-                </>
-              )}
-              {!compact && <span className="composer-spacer" />}
-              <InputGroupButton className="model-control" onClick={onSettings}>
-                {hasKey ? model : '配置模型'}
-                <ChevronDown data-icon="inline-end" />
-              </InputGroupButton>
-              {running && prompt.trim().length < 2 ? (
-                <InputGroupButton
-                  size="icon-sm"
-                  variant="default"
-                  aria-label="停止任务"
-                  disabled={pending}
-                  onClick={onStop}
-                >
-                  <Square />
+                </InputGroupAddon>
+              ) : null}
+              <InputGroupTextarea
+                id="agent-prompt"
+                ref={textareaRef}
+                placeholder={
+                  compact
+                    ? '描述你要找的工作，或询问投递情况…'
+                    : '继续找工作，或询问进度、投递情况…'
+                }
+                value={prompt}
+                onChange={e => setPrompt(e.target.value)}
+                rows={compact ? 1 : 3}
+                maxLength={3000}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    if (!pending && prompt.trim().length >= 2) onSend();
+                  }
+                }}
+              />
+              <InputGroupAddon
+                align={compact ? 'inline-end' : 'block-end'}
+                className="composer-tools composer-actions"
+              >
+                {!compact ? (
+                  <InputGroupButton onClick={onPlugins} aria-label="选择插件">
+                    <Puzzle data-icon="inline-start" />
+                    {pluginLabel}
+                  </InputGroupButton>
+                ) : null}
+                {!compact ? <span className="composer-spacer" /> : null}
+                <InputGroupButton className="model-control" onClick={onSettings}>
+                  {hasKey ? model : '配置模型'}
+                  <ChevronDown data-icon="inline-end" />
                 </InputGroupButton>
-              ) : (
-                <InputGroupButton
-                  size="icon-sm"
-                  variant="default"
-                  type="submit"
-                  aria-label="发送需求"
-                  disabled={pending || prompt.trim().length < 2}
-                >
-                  <ArrowUp />
-                </InputGroupButton>
-              )}
-            </InputGroupAddon>
-          </InputGroup>
-        </Field>
-      </FieldGroup>
-    </form>
+                {running && prompt.trim().length < 2 ? (
+                  <InputGroupButton
+                    size="icon-sm"
+                    variant="default"
+                    aria-label="停止任务"
+                    disabled={pending}
+                    onClick={onStop}
+                  >
+                    <Square />
+                  </InputGroupButton>
+                ) : (
+                  <InputGroupButton
+                    size="icon-sm"
+                    variant="default"
+                    type="submit"
+                    aria-label="发送需求"
+                    disabled={pending || prompt.trim().length < 2}
+                  >
+                    <ArrowUp />
+                  </InputGroupButton>
+                )}
+              </InputGroupAddon>
+            </InputGroup>
+          </Field>
+        </FieldGroup>
+      </form>
+    </div>
   );
 }

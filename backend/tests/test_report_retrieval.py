@@ -8,8 +8,6 @@ from app.ai.provider import Provider
 from app.domain.greetings import fingerprint, job_context, model_draft_current, report_context
 from app.domain.profile import load_profile, report_facts, sync_report_facts
 
-ROOT = Path("/Users/xiaohuanghua/Documents/hhh/2026/resume/misc/reports/resume-memect")
-
 
 @pytest.mark.parametrize(
     ("title", "description", "report"),
@@ -17,34 +15,36 @@ ROOT = Path("/Users/xiaohuanghua/Documents/hhh/2026/resume/misc/reports/resume-m
         (
             "文档前端工程师",
             "Vue3 TypeScript PDF.js 坐标转换、原文双向定位和表格人工校正",
-            "01-文档解析与OCR平台.md",
+            "document.md",
         ),
         (
             "AI应用全栈工程师",
             "Python FastAPI 文档语义分块、知识抽取、Skills生成、SKIP LOCKED 多实例调度和 Redis Lua 并发槽",
-            "16-ToSkill后端-文档转Skills知识生产.md",
+            "automation.md",
         ),
         (
             "音视频前端工程师",
             "React WebSocket 实时转写、录音、PCM 音频采集、WaveSurfer 时间轴",
-            "08-会议助手.md",
+            "audio.md",
         ),
         (
             "文档编辑器前端",
             "OnlyOffice TypeScript 插件、批注、修订、书签 Range 和 postMessage 跨窗口通信",
-            "09-onlyoffice-审阅插件.md",
+            "editor.md",
         ),
         (
             "AI应用开发工程师",
             "负责 Agent 核心架构设计，智能体任务规划与执行，优化多轮对话和模型调用链路，熟悉 LangChain 和 Prompt。",
-            "17-Skills2App后端-PDF2App构建与Runtime平台.md",
+            "agent.md",
         ),
     ],
 )
-def test_jd_retrieves_different_project_reports(tmp_path, title, description, report):
+def test_jd_retrieves_different_project_reports(
+    tmp_path, title, description, report, sample_reports
+):
     # Keep coverage of the legacy report fallback when no handbook is configured.
-    shutil.copytree(ROOT / "projects", tmp_path / "projects")
-    shutil.copy2(ROOT / "project-ownership.json", tmp_path / "project-ownership.json")
+    shutil.copytree(sample_reports / "projects", tmp_path / "projects")
+    shutil.copy2(sample_reports / "project-ownership.json", tmp_path / "project-ownership.json")
     profile = load_profile(tmp_path)
     rows = report_context(tmp_path, {"title": title, "description": description}, profile["facts"])
     assert report in {Path(row["source"]).name for row in rows[:3]}
@@ -79,12 +79,12 @@ def test_ownership_is_scoped_to_manifest_and_changes_require_review(tmp_path):
     )
 
 
-def test_report_exclusion_cannot_be_bypassed_by_old_summary():
-    profile = load_profile(ROOT)
-    owned = next(f for f in profile["facts"] if f.get("reportFile") == "01-文档解析与OCR平台.md")
+def test_report_exclusion_cannot_be_bypassed_by_old_summary(sample_reports):
+    profile = load_profile(sample_reports)
+    owned = next(f for f in profile["facts"] if f.get("reportFile") == "document.md")
     owned["status"] = "excluded"
     rows = report_context(
-        ROOT, {"title": "前端", "description": "PDF.js 原文坐标转换"}, profile["facts"]
+        sample_reports, {"title": "前端", "description": "PDF.js 原文坐标转换"}, profile["facts"]
     )
     assert all(
         row.get("projectReport", Path(row["source"]).name) != owned["reportFile"] for row in rows

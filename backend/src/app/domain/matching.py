@@ -88,6 +88,15 @@ def salary_range(text: str) -> tuple[float, float] | None:
     return min(low, high), max(low, high)
 
 
+def company_size_floor(text: str) -> int | None:
+    normalized = unicodedata.normalize("NFKC", text).replace(",", "").replace("，", "")
+    match = re.search(r"(\d+)\s*(?:-|–|~|至|到)\s*\d+\s*人", normalized)
+    if match:
+        return int(match[1])
+    match = re.search(r"(\d+)\s*人\s*(?:以上|及以上|\+)", normalized)
+    return int(match[1]) if match else None
+
+
 def matching_facts(job: dict[str, Any], facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     text = (job["title"] + " " + job["description"]).lower()
     scored = [
@@ -98,22 +107,83 @@ def matching_facts(job: dict[str, Any], facts: list[dict[str, Any]]) -> list[dic
     return [f for score, f in sorted(scored, key=lambda p: -p[0]) if score > 0]
 
 
-def role_matches(title: str, roles: list[str]) -> bool:
-    patterns = {
-        "前端工程师": r"前端|front.?end",
-        "全栈工程师": r"全栈|full.?stack",
-        "后端工程师": r"后端|back.?end",
-    }
-    compact = re.sub(r"\s+", "", title)
+ROLE_PATTERNS = {
+    "前端工程师": r"前端|front.?end",
+    "全栈工程师": r"全栈|full.?stack",
+    "后端工程师": r"后端|back.?end",
+}
+AI_APPLICATION = r"(?:AI|人工智能|生成式AI|LLM|大模型|AIGC)(?:应用|Agent)|智能体|(?<![a-z])Agent"
+AI_ROLE = re.compile(AI_APPLICATION, re.I)
+AI_ENGINEERING = r"开发|研发|工程师|架构师|工程化|技术(?:专家|负责人)|Engineer|Developer|Architect"
+AI_ENGINEERING_TITLE = re.compile(
+    rf"(?:{AI_APPLICATION}).{{0,16}}(?:{AI_ENGINEERING})|"
+    rf"(?:{AI_ENGINEERING}).{{0,12}}(?:{AI_APPLICATION})",
+    re.I,
+)
+AI_NON_ENGINEERING = re.compile(
+    r"产品(?:经理|专家|总监)|项目经理|运营(?:专员|经理|总监)|销售|售前(?:工程师|顾问)|"
+    r"招生|客服|讲师|培训师|课程顾问|实施顾问|招聘专员|测试(?:开发)?工程师",
+    re.I,
+)
+AI_CANDIDATE_TITLE = re.compile(
+    rf"(?:AI|人工智能|大模型|LLM|AIGC|RAG|LangChain|LangGraph|MCP).{{0,20}}(?:{AI_ENGINEERING})|"
+    rf"(?:{AI_ENGINEERING}).{{0,20}}(?:AI|人工智能|大模型|LLM|AIGC|RAG|LangChain|LangGraph|MCP)",
+    re.I,
+)
+AI_APPLICATION_EVIDENCE = re.compile(
+    rf"{AI_APPLICATION}|\b(?:RAG|LangChain|LangGraph|MCP)\b|检索增强|"
+    r"知识库|提示词|Prompt|工具调用|function.?calling|文档智能|智能文档|文档解析",
+    re.I,
+)
+
+
+def compact_title(title: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", title))
+
+
+def ai_application_roles(roles: list[str]) -> bool:
+    return any(AI_ROLE.search(compact_title(role)) for role in roles)
+
+
+def literal_role_match(title: str, roles: list[str]) -> bool:
+    compact = compact_title(title)
     return any(
-        re.search(patterns.get(role, re.escape(re.sub(r"\s+", "", role))), compact, re.I)
+        re.search(ROLE_PATTERNS.get(role, re.escape(compact_title(role))), compact, re.I)
         for role in roles
+    )
+
+
+def role_matches(title: str, roles: list[str]) -> bool:
+    if literal_role_match(title, roles):
+        return True
+    return ai_application_roles(roles) and bool(AI_ENGINEERING_TITLE.search(compact_title(title)))
+
+
+def job_role_matches(job: dict[str, Any], roles: list[str], *, full: bool = False) -> bool:
+    if role_matches(job["title"], roles):
+        return True
+    if not ai_application_roles(roles):
+        return False
+    title = compact_title(job["title"])
+    # Broad engineering titles need a JD read before their actual direction
+    # can be judged. A keyword on a list card is not proof of an application job.
+    if not (AI_CANDIDATE_TITLE.search(title) or AI_ROLE.search(title)):
+        return False
+    if not full:
+        return True
+    description = job.get("description", "")
+    return bool(
+        AI_APPLICATION_EVIDENCE.search(description)
+        and re.search(
+            r"开发|研发|构建|实现|集成|设计|部署|编排|优化|维护|落地|接入|搭建", description
+        )
     )
 
 
 def occupation_mismatch(job: dict[str, Any], roles: list[str]) -> str:
     """Reject occupations where a search word describes a product, not the work."""
-    engineering = any(
+    ai_application = ai_application_roles(roles)
+    engineering = ai_application or any(
         re.search(
             r"前端|后端|全栈|开发|研发|工程师|frontend|backend|full.?stack|agent|智能体|AI应用",
             role,
@@ -129,6 +199,10 @@ def occupation_mismatch(job: dict[str, Any], roles: list[str]) -> str:
         re.search(chip_frontend + r"|RTL|集成电路", role, re.I) for role in roles
     ):
         return "实际岗位为芯片数字前端设计，不属于软件前端、全栈或 AI 应用开发"
+    if ai_application and re.search(
+        r"摄像头模组|电路(?:设计|开发)|硬件(?:开发|设计)|芯片(?:设计|验证)", title, re.I
+    ):
+        return "实际岗位为硬件、芯片或模组设计，非 AI 应用软件研发岗位"
     wrong = re.search(
         r"课程顾问|课程销售|招生(?:顾问|老师|专员)|教育咨询师|学习规划师|学业规划师|"
         r"销售(?:顾问|代表|专员|经理|总监)|商务拓展|客户经理|招聘(?:顾问|专员)|猎头|"
@@ -139,12 +213,20 @@ def occupation_mismatch(job: dict[str, Any], roles: list[str]) -> str:
     )
     if wrong:
         return "实际岗位为课程咨询、销售、教学或招聘，非软件研发岗位"
-    software_title = re.search(
+    compact = compact_title(title)
+    category = (
+        AI_NON_ENGINEERING.search(compact)
+        if ai_application and (AI_ROLE.search(compact) or AI_CANDIDATE_TITLE.search(compact))
+        else None
+    )
+    if category and not any(category.group() in compact_title(role) for role in roles):
+        return "职位名称指向产品、运营、咨询或销售，非 AI 应用研发岗位"
+    software_title = (ai_application and AI_ENGINEERING_TITLE.search(compact)) or re.search(
         r"(?:前端|后端|全栈|软件|Web|H5|AI应用|智能体|Agent|大模型应用).{0,8}"
         r"(?:开发|研发|工程师|架构师|技术负责人)|"
         r"(?:开发|研发).{0,4}(?:工程师|架构师)|"
         r"\b(?:front.?end|back.?end|full.?stack)\s*(?:developer|engineer|architect)\b",
-        re.sub(r"\s+", "", title),
+        compact,
         re.I,
     )
     if not software_title and re.search(
@@ -193,9 +275,18 @@ def occupation_mismatch(job: dict[str, Any], roles: list[str]) -> str:
 
 def search_filter(job: dict[str, Any], criteria: Criteria, *, full: bool = False) -> bool:
     """Search constraints are separate from candidate experience / contact eligibility."""
-    if not role_matches(job["title"], criteria.roles) or occupation_mismatch(job, criteria.roles):
+    if not job_role_matches(job, criteria.roles, full=full) or occupation_mismatch(
+        job, criteria.roles
+    ):
         return False
     if (full or job["city"]) and criteria.city != "远程" and criteria.city not in job["city"]:
+        return False
+    size_floor = company_size_floor(job.get("companySizeText", ""))
+    if (
+        criteria.companySizeMin is not None
+        and size_floor is not None
+        and size_floor < criteria.companySizeMin
+    ):
         return False
     salary = salary_range(job["salaryText"])
     if salary is None:
@@ -224,8 +315,15 @@ def rank(job: dict[str, Any], criteria: Criteria, profile: dict[str, Any]) -> di
     else:
         score += 12
         reasons.append(criteria.city + "工作地点")
+    size_floor = company_size_floor(job.get("companySizeText", ""))
+    if criteria.companySizeMin is not None and size_floor is not None:
+        if size_floor < criteria.companySizeMin:
+            eligible = False
+            gaps.append("公司规模低于要求")
+        else:
+            reasons.append(f"公司规模至少 {criteria.companySizeMin} 人")
     mismatch = occupation_mismatch(job, criteria.roles)
-    if not role_matches(job["title"], criteria.roles) or mismatch:
+    if not job_role_matches(job, criteria.roles, full=True) or mismatch:
         eligible = False
         gaps.append(mismatch or "岗位方向不符合")
     else:

@@ -1,5 +1,4 @@
 import shutil
-from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -7,6 +6,7 @@ from pydantic import ValidationError
 from app.ai.provider import Provider
 from app.domain.resume import render_template_pdf
 from app.domain.resume_template import (
+    ADDITIONS_NAME,
     BASE_NAME,
     KNOWLEDGE,
     PORT,
@@ -16,8 +16,6 @@ from app.domain.resume_template import (
     project_block,
     resume_html,
 )
-
-ROOT = Path("/Users/xiaohuanghua/Documents/hhh/2026/resume/misc/reports/resume-memect")
 
 
 def selection(port=False, knowledge=False):
@@ -33,8 +31,11 @@ def selection(port=False, knowledge=False):
 @pytest.mark.parametrize(
     "port,knowledge", [(False, False), (True, False), (False, True), (True, True)]
 )
-def test_only_approved_project_swaps_leave_every_other_section_verbatim(tmp_path, port, knowledge):
-    shutil.copy2(ROOT / BASE_NAME, tmp_path / BASE_NAME)
+def test_only_approved_project_swaps_leave_every_other_section_verbatim(
+    tmp_path, port, knowledge, sample_reports
+):
+    shutil.copy2(sample_reports / BASE_NAME, tmp_path / BASE_NAME)
+    shutil.copy2(sample_reports / ADDITIONS_NAME, tmp_path / ADDITIONS_NAME)
     template = ResumeTemplate.load(tmp_path)
     content = template.compose(selection(port, knowledge))
     assert content.split("## 代表项目")[0] == template.markdown.split("## 代表项目")[0]
@@ -67,12 +68,15 @@ def test_only_approved_project_swaps_leave_every_other_section_verbatim(tmp_path
     assert (tmp_path / BASE_NAME).read_text() == template.markdown
 
 
-def test_missing_or_changed_base_structure_does_not_fall_back_to_rewriting(tmp_path):
+def test_missing_or_changed_base_structure_does_not_fall_back_to_rewriting(
+    tmp_path, sample_reports
+):
     with pytest.raises(ValueError, match="未找到简历底稿"):
         ResumeTemplate.load(tmp_path)
     (tmp_path / BASE_NAME).write_text(
-        (ROOT / BASE_NAME).read_text().replace("### Phoenix", "### 其他")
+        (sample_reports / BASE_NAME).read_text().replace("### Phoenix", "### 其他")
     )
+    shutil.copy2(sample_reports / ADDITIONS_NAME, tmp_path / ADDITIONS_NAME)
     with pytest.raises(ValueError, match="Phoenix"):
         ResumeTemplate.load(tmp_path)
 

@@ -1,5 +1,10 @@
 import { useState } from 'react';
+
 import { Monitor, Moon, Sun } from 'lucide-react';
+
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -7,17 +12,16 @@ import {
   DialogTitle,
   DialogDescription,
 } from '@/components/ui/dialog';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Field, FieldGroup, FieldLabel, FieldDescription } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import type { Dashboard } from '../../../shared/types';
-import type { Act } from './use-agent';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import type { ThemeMode } from '@/lib/theme';
+
+import type { Dashboard } from '@shared/types';
+
 import { platformQuotaText } from './quota';
+import type { Act } from './use-agent';
 
 export function SettingsDialog({
   open,
@@ -96,8 +100,9 @@ function SettingsBody({
       '/settings',
       {
         dailyBudget: settings.dailyBudget,
-        monitorReplies: settings.monitorReplies,
+        monitorReplies: false,
         autoPrepareResume: settings.autoPrepareResume,
+        searchBatchReview: settings.searchBatchReview ?? false,
         baseUrl: settings.baseUrl,
         model: settings.model,
         ...(key.trim() ? { apiKey: key.trim() } : {}),
@@ -138,6 +143,21 @@ function SettingsBody({
           </Field>
           <Field orientation="horizontal">
             <Checkbox
+              id="search-batch-review"
+              checked={settings.searchBatchReview ?? false}
+              onCheckedChange={v =>
+                setSettings({ ...settings, searchBatchReview: !!v })
+              }
+            />
+            <FieldLabel htmlFor="search-batch-review">
+              BOSS 每批新岗位先让我确认
+            </FieldLabel>
+          </Field>
+          <FieldDescription>
+            搜索列表返回一批候选后暂停，确认保留再读取完整 JD；关闭后自动继续。
+          </FieldDescription>
+          <Field orientation="horizontal">
+            <Checkbox
               id="auto-resume"
               checked={settings.autoPrepareResume}
               onCheckedChange={v =>
@@ -145,14 +165,6 @@ function SettingsBody({
               }
             />
             <FieldLabel htmlFor="auto-resume">招聘方索要简历后自动准备</FieldLabel>
-          </Field>
-          <Field orientation="horizontal">
-            <Checkbox
-              id="monitor-replies"
-              checked={settings.monitorReplies}
-              onCheckedChange={v => setSettings({ ...settings, monitorReplies: !!v })}
-            />
-            <FieldLabel htmlFor="monitor-replies">定时检查关联会话的回复</FieldLabel>
           </Field>
           <Button disabled={pending} onClick={() => void save()}>
             保存设置
@@ -217,18 +229,18 @@ function SettingsBody({
               onChange={e => setSettings({ ...settings, model: e.target.value })}
               placeholder={isArk ? '方舟模型 ID 或推理接入点 ep-…' : '模型名称'}
             />
-            {isArk && (
+            {isArk ? (
               <FieldDescription>
                 填写方舟控制台提供的模型 ID 或推理接入点 ID，所选模型需支持工具调用。
               </FieldDescription>
-            )}
+            ) : null}
           </Field>
           <Field>
             <FieldLabel htmlFor="model-key">
               API Key
-              {data.settings.hasApiKey && !changedHost && (
+              {data.settings.hasApiKey && !changedHost ? (
                 <Badge variant="secondary">已保存</Badge>
-              )}
+              ) : null}
             </FieldLabel>
             <Input
               id="model-key"
@@ -262,7 +274,7 @@ function SettingsBody({
             >
               测试已保存的模型
             </Button>
-            {data.settings.hasApiKey && (
+            {data.settings.hasApiKey ? (
               <Button
                 variant="ghost"
                 disabled={pending}
@@ -276,7 +288,7 @@ function SettingsBody({
               >
                 移除密钥
               </Button>
-            )}
+            ) : null}
           </div>
         </FieldGroup>
       </TabsContent>

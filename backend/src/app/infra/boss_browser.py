@@ -12,27 +12,22 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from pydantic import ValidationError
+
 from app.core.config import Settings
+from app.core.resources import EXTENSION_DIR
 from app.domain.boss_access import STOP_CODES, can_check, stop_message
 from app.domain.boss_pacing import policy
+from app.domain.connectors import BOSS_CITY_CODES
 from app.domain.schemas import ResultInput
 from app.domain.service import WRITES, JobService
 from app.infra.chrome import ChromeContext, ChromeError, ChromeFrame, ChromePage, launch_chrome
 from app.infra.db import boss_account_key, event, items, now, put, require
+from app.infra.diagnostics import error_details
 
 logger = logging.getLogger("fkjob.browser")
-CITY_CODES = {
-    "上海": "101020100",
-    "北京": "101010100",
-    "深圳": "101280600",
-    "杭州": "101210100",
-    "广州": "101280100",
-    "成都": "101270100",
-    "南京": "101190100",
-    "苏州": "101190400",
-    "武汉": "101200100",
-}
-ADAPTER = Path(__file__).resolve().parents[4] / "extension" / "page.js"
+CITY_CODES = BOSS_CITY_CODES
+ADAPTER = EXTENSION_DIR / "page.js"
 CHECK_TIMEOUT = 20
 
 
@@ -45,6 +40,11 @@ class PageFailure(ValueError):
 class BossBrowser:
     def __init__(self, jobs: JobService, config: Settings) -> None:
         self.jobs, self.config = jobs, config
+        # The adapter and the imported Python schemas must have the same
+        # lifetime. Reading page.js on every action mixed newly edited JS with
+        # an old long-running backend and caused extra-field validation errors.
+        self._adapter_source = ADAPTER.read_text(encoding="utf-8")
+        self._adapter_hash = hashlib.sha256(self._adapter_source.encode()).hexdigest()[:16]
         self.profile = config.data_dir / "browser" / "boss"
         self._task: asyncio.Task[None] | None = None
         self._command: asyncio.Task[None] | None = None
@@ -136,6 +136,10 @@ class BossBrowser:
 
     async def connect(self, *, user_confirmed_restored: bool = False) -> dict[str, Any]:
         async with self._lock:
+            if self._task and self.active and self._status in {"error", "closed"}:
+                # The visible failure can precede asynchronous queue cleanup.
+                # Finish that cleanup before deciding an old worker is still usable.
+                await self._task
             # An explicit report of early recovery allows one check; it does
             # not clear the guard. Polling and task resumes cannot opt into it.
             if self.jobs.access_guard and (
@@ -259,7 +263,7 @@ class BossBrowser:
             raise PageFailure("PAGE_CLOSED", "BOSS 操作窗口已关闭，请重新打开")
         if not self._boss_url(target.url):
             raise PageFailure("WRONG_PAGE", "请在连接窗口中打开 BOSS 网站")
-        await target.evaluate(ADAPTER.read_text())
+        await target.evaluate(self._adapter_source)
         args = {**args, "_pacing": policy(self.config)}
         if (action.startswith("greet") or action == "resume") and self._account_id:
             args = {"_accountId": self._account_id, **args}
@@ -270,6 +274,7 @@ class BossBrowser:
                 return {...result, _communicationQuota: quota.data};
             }""",
             [action, args],
+            **({"timeout": self._search_eval_timeout(args)} if action == "search" else {}),
         )
         await self._observe_current_quota(result.pop("_communicationQuota", None))
         data = result.get("data") or {}
@@ -283,6 +288,13 @@ class BossBrowser:
             )
             self._clear_bridge()
         return result
+
+    def _search_eval_timeout(self, args: dict[str, Any]) -> float:
+        requested = int(args.get("maxPages") or self.config.boss_search_max_load_actions)
+        actions = min(self.config.boss_search_max_load_actions, max(1, requested))
+        max_step = self.config.boss_read_step_seconds * (1 + self.config.boss_wait_variation_ratio)
+        # Each paced action can also wait up to five seconds for the list to settle.
+        return max(60, 15 + actions * (max_step + 5))
 
     async def _fresh_account_probe(self) -> dict[str, Any]:
         if not self._context:
@@ -639,10 +651,13 @@ class BossBrowser:
         # A BOSS tab may have redirected home or changed its search filters.
         parsed = urlparse(page.url)
         params = parse_qs(parsed.query)
+        filters = args.get("bossFilters") or {}
         if (
             parsed.path != "/web/geek/jobs"
             or params.get("query") != [args["query"]]
             or params.get("city") != [CITY_CODES.get(args["city"])]
+            or params.get("salary", []) != ([filters["salary"]] if filters.get("salary") else [])
+            or params.get("scale", []) != ([filters["scale"]] if filters.get("scale") else [])
         ):
             navigate = True
         self._search_pages[key] = page
@@ -656,6 +671,8 @@ class BossBrowser:
     @staticmethod
     def _search_url(args: dict[str, Any], city: str, cursor: Any = None) -> str:
         values = {"query": args["query"], "city": city}
+        filters = args.get("bossFilters") or {}
+        values.update({k: v for k, v in filters.items() if v})
         if isinstance(cursor, dict):
             parsed = urlparse(str(cursor.get("url", "")))
             params = parse_qs(parsed.query)
@@ -665,6 +682,9 @@ class BossBrowser:
                 and parsed.path == "/web/geek/jobs"
                 and params.get("query") == [args["query"]]
                 and params.get("city") == [city]
+                and params.get("salary", [])
+                == ([filters["salary"]] if filters.get("salary") else [])
+                and params.get("scale", []) == ([filters["scale"]] if filters.get("scale") else [])
                 and len(params.get("page", [])) == 1
                 and params["page"][0].isdigit()
             ):
@@ -726,6 +746,25 @@ class BossBrowser:
 
     async def _execute(self, command: dict[str, Any]) -> None:
         action, args = command["type"], command["args"]
+        run_id = command.get("taskId", "browser")
+        attempt_id = command.get("attemptId")
+        started = time.monotonic()
+        stage = "prepare"
+        page = None
+        raw_result = None
+
+        async def record(step: str, **data: Any) -> None:
+            await self.jobs.db.trace(
+                run_id, step, data, command_id=command["id"], attempt_id=attempt_id
+            )
+
+        await record(
+            "browser.started",
+            action=action,
+            arguments=args,
+            adapterHash=self._adapter_hash,
+            resultFields=list(ResultInput.model_fields),
+        )
         if action in WRITES and self._account_id:
             if command.get("accountKey", "") != self.jobs.account_key(self._account_id):
                 await self.jobs.command_result(
@@ -741,7 +780,12 @@ class BossBrowser:
             # Keep the leased command bound to its account across every await/navigation.
             args = {**args, "_accountId": self._account_id}
         try:
-            async with asyncio.timeout(150):
+            # The outer deadline also covers navigation and initial content readiness.
+            command_timeout = (
+                max(240, 70 + self._search_eval_timeout(args)) if action == "search" else 150
+            )
+            async with asyncio.timeout(command_timeout):
+                stage = "select_page"
                 navigate = True
                 if action == "search" and args.get("groupId"):
                     page, navigate = await self._search_execution_page(command)
@@ -757,46 +801,82 @@ class BossBrowser:
                         raise PageFailure(
                             "UNSUPPORTED_CITY", "暂不支持自动搜索这个城市，请手动搜索后导入岗位"
                         )
+                    stage = "read_plan"
                     read_plan = await self.jobs.search_plan(command["taskId"], command)
+                    await record("browser.read_plan", plan=read_plan)
+                    command["args"].setdefault("bossFilters", read_plan.get("bossFilters", {}))
                     if navigate:
+                        stage = "navigate"
+                        await record(
+                            "browser.navigation",
+                            url=self._search_url(args, city, read_plan.get("cursor")),
+                        )
                         await self._navigate(
                             page,
                             self._search_url(args, city, read_plan.get("cursor")),
                         )
-                        # The navigation already consumed this read's page
-                        # action. Read mounted cards only; a later paced command
-                        # may scroll or paginate, never both in this command.
-                        read_plan = {**read_plan, "maxPages": 1}
                 if action in {"detail", "greet"} and page.url != args["url"]:
+                    stage = "navigate"
+                    await record("browser.navigation", url=args["url"])
                     await self._navigate(page, args["url"])
+                stage = "wait_content"
                 await self._wait_content(page, action)
-                result = ResultInput.model_validate(
+                await record("browser.content_ready", url=page.url)
+                stage = "collect" if action == "search" else "invoke"
+                raw_result = (
                     await self._collect_search(command, page, read_plan)
                     if action == "search"
                     else await self._greet(args, page)
                     if action == "greet"
                     else await self._invoke(action, args, page)
-                ).model_dump()
+                )
+                await record("browser.raw_result", output=raw_result)
+                stage = "validate_result"
+                result = ResultInput.model_validate(raw_result).model_dump()
         except asyncio.CancelledError:
+            await record(
+                "browser.cancelled",
+                stage=stage,
+                durationMs=round((time.monotonic() - started) * 1000),
+            )
             raise
         except Exception as exc:
+            diagnostic = error_details(exc)
             code = (
                 exc.code
                 if isinstance(exc, PageFailure)
                 else (
-                    "PAGE_CLOSED"
+                    "RESULT_VALIDATION_ERROR"
+                    if isinstance(exc, ValidationError)
+                    else "PAGE_CLOSED"
                     if self._work_page and self._work_page.is_closed()
                     else "PAGE_READ_ERROR"
                 )
             )
-            logger.warning("BOSS %s failed: code=%s exception=%s", action, code, type(exc).__name__)
+            logger.warning("BOSS %s failed: code=%s stage=%s", action, code, stage)
+            validation = diagnostic.get("validationErrors", [])
+            fields = ", ".join(".".join(map(str, e["loc"])) + ": " + e["msg"] for e in validation)
+            await record(
+                "browser.error",
+                stage=stage,
+                error=diagnostic,
+                rawResult=raw_result,
+                pageUrl=page.url if page else None,
+                durationMs=round((time.monotonic() - started) * 1000),
+            )
             result = {
                 "ok": False,
                 "uncertain": action in WRITES,
                 "code": code,
                 "message": str(exc)
                 if isinstance(exc, PageFailure)
+                else (
+                    f"读取结果校验失败（{diagnostic.get('schema', '')}：{fields[:700]}）；"
+                    "进度已保留，详细日志已保存"
+                )
+                if validation
                 else "页面读取发生异常，任务已暂停；连接状态单独核实",
+                "meta": {**diagnostic, "action": action, "stage": stage, "attemptId": attempt_id},
             }
         if not result["ok"]:
             self._page_problem = {
@@ -813,6 +893,9 @@ class BossBrowser:
                     await self._work_page.bring_to_front()
         else:
             self._page_problem = None
+        await record(
+            "browser.finished", result=result, durationMs=round((time.monotonic() - started) * 1000)
+        )
         prepare = await self.jobs.command_result(command["id"], result)
         for job_id in prepare:
             await self.jobs.prepare_resume(job_id)
@@ -1091,7 +1174,13 @@ class BossBrowser:
                 progress = await page.evaluate("window.FKJOBPage?.searchProgress")
                 if progress and not await self.jobs.search_progress(command["id"], progress):
                     raise PageFailure("READ_PAUSED", "岗位收集已暂停，已读取的岗位保留")
-            return await pending
+            result = await pending
+            # A fast final scroll may finish between progress polls. Persist its
+            # receipt too, before validating the adapter's final response.
+            progress = await page.evaluate("window.FKJOBPage?.searchProgress")
+            if progress:
+                await self.jobs.search_progress(command["id"], progress)
+            return result
         finally:
             if not pending.done():
                 with contextlib.suppress(Exception):
@@ -1163,9 +1252,16 @@ class BossBrowser:
                     self._running = None
                     try:
                         finished.result()
-                    except Exception:
+                    except Exception as exc:
                         logger.exception("BOSS command completion failed")
                         if running:
+                            await self.jobs.db.trace(
+                                running["taskId"],
+                                "command.processing_error",
+                                {"error": error_details(exc)},
+                                command_id=running["id"],
+                                attempt_id=running.get("attemptId"),
+                            )
                             await self.jobs.command_result(
                                 running["id"],
                                 {
@@ -1173,13 +1269,15 @@ class BossBrowser:
                                     "uncertain": running["type"] in WRITES,
                                     "code": "RESULT_PROCESSING_ERROR",
                                     "message": "执行结果保存失败，任务已暂停；已保存进度保留，请处理后继续",
+                                    "meta": error_details(exc),
                                 },
                             )
                 if self._session_ready:
                     if previous != "connected" or time.monotonic() - self._last_saved > 60:
                         await self._save_login()
                     if not self._command:
-                        command = await self.jobs.next_command()
+                        # Managed Chrome prepares the search plan once, immediately before reading.
+                        command = await self.jobs.next_command(prepare_search_plan=False)
                         if command:
                             self._running = command
                             self._command = asyncio.create_task(self._execute(command))
@@ -1249,9 +1347,12 @@ class BossBrowser:
             raise
         except Exception as exc:
             logger.warning("BOSS browser stopped: %s", type(exc).__name__)
+            self._probe_error = type(exc).__name__
             self._status, self._message = (
                 "error",
-                "无法打开 BOSS 浏览器，请关闭旧的连接窗口后重试，并确认 Chrome 已安装",
+                str(exc)
+                if isinstance(exc, ChromeError)
+                else "无法打开 BOSS 浏览器，请关闭旧的连接窗口后重试，并确认 Chrome 已安装",
             )
         finally:
             self._clear_bridge()

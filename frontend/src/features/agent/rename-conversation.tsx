@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
+
 import { LoaderCircle } from 'lucide-react';
+
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import {
   Dialog,
   DialogContent,
@@ -11,7 +11,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import type { Conversation } from '../../../shared/types';
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+
+import type { Conversation } from '@shared/types';
 
 export function RenameConversationDialog({
   conversation,
@@ -99,9 +102,9 @@ export function RenameConversationDialog({
               取消
             </Button>
             <Button type="submit" disabled={pending || !normalized}>
-              {pending && (
+              {pending ? (
                 <LoaderCircle data-icon="inline-start" className="animate-spin" />
-              )}
+              ) : null}
               {pending ? '正在保存…' : '保存'}
             </Button>
           </DialogFooter>

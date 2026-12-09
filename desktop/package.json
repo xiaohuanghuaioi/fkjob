@@ -1,0 +1,38 @@
+{
+  "name": "fkjob-desktop",
+  "productName": "FKJOB",
+  "version": "0.1.0",
+  "private": true,
+  "description": "FKJOB desktop job search workspace",
+  "author": "FKJOB",
+  "main": "main.cjs",
+  "scripts": {
+    "prepare:desktop": "pnpm --dir ../frontend build && node build-runtime.cjs",
+    "dist": "npm run prepare:desktop && electron-builder --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.6.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.fkjob.desktop",
+    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
+    "directories": { "output": "dist" },
+    "files": ["main.cjs"],
+    "extraResources": [
+      { "from": "runtime/fkjob-backend", "to": "backend" },
+      { "from": "../frontend/dist", "to": "web" }
+    ],
+    "mac": {
+      "icon": "assets/icon.icns",
+      "target": ["dmg"],
+      "category": "public.app-category.productivity",
+      "identity": "-"
+    },
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": ["nsis"]
+    },
+    "nsis": { "deleteAppDataOnUninstall": false }
+  }
+}

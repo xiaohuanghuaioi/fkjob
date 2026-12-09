@@ -1,0 +1,61 @@
+name: Build FKJOB desktop
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple Silicon
+            runner: macos-15
+            flags: --mac --arm64
+            artifact: fkjob-macos-arm64
+            pattern: desktop/dist/*.dmg
+          - name: macOS Intel
+            runner: macos-15-intel
+            flags: --mac --x64
+            artifact: fkjob-macos-x64
+            pattern: desktop/dist/*.dmg
+          - name: Windows x64
+            runner: windows-2025
+            flags: --win --x64
+            artifact: fkjob-windows-x64
+            pattern: desktop/dist/*.exe
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+      - uses: astral-sh/setup-uv@v7
+      - run: uv python install 3.12
+      - run: pnpm --dir frontend install --frozen-lockfile
+      - run: npm ci --no-audit --no-fund
+        working-directory: desktop
+      - run: npm run prepare:desktop
+        working-directory: desktop
+      - run: node desktop/smoke-runtime.cjs
+      - run: npm exec -- electron-builder --publish never ${{ matrix.flags }}
+        working-directory: desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.pattern }}
+          if-no-files-found: error

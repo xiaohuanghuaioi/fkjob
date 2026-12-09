@@ -10,9 +10,10 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-BASE_NAME = "14-林志意-AI Agent应用全栈简历-讨论稿.md"
+BASE_NAME = "resume-base.md"
 TEMPLATE_VERSION = 1
-ADDITIONS_PATH = Path(__file__).with_name("assets") / "resume-projects.md"
+LIBRARY_TEMPLATE_VERSION = 2
+ADDITIONS_NAME = "resume-projects.md"
 WIKI = "投资 Wiki 知识生产与质量验证"
 PORT = "港口机械智能照明系统"
 KNOWLEDGE = "研发知识库"
@@ -98,7 +99,9 @@ class ResumeTemplate:
             raise ValueError(f"未找到简历底稿 {BASE_NAME}，请恢复底稿后重新生成")
         sources = []
         texts = []
-        for path in (base, ADDITIONS_PATH):
+        for path in (base, reports_dir / ADDITIONS_NAME):
+            if not path.is_file():
+                raise ValueError(f"未找到简历资料 {path.name}，请补齐后重新生成")
             raw = path.read_bytes()
             texts.append(raw.decode("utf-8"))
             sources.append({"source": str(path.resolve()), "hash": hashlib.sha256(raw).hexdigest()})
@@ -152,30 +155,35 @@ def rule_selection(job: dict[str, Any]) -> ResumeSelection:
 
 
 def resume_template_current(resume: dict[str, Any]) -> bool:
-    return resume.get("generation", {}).get("templateVersion") == TEMPLATE_VERSION
+    return resume.get("generation", {}).get("templateVersion") in {
+        TEMPLATE_VERSION,
+        LIBRARY_TEMPLATE_VERSION,
+    }
 
 
 def resume_generation_current(
     job: dict[str, Any], profile: dict[str, Any], resume: dict[str, Any]
 ) -> bool:
     from app.domain.greetings import fingerprint, job_context
+    from app.domain.library import library_source_current
 
     meta = resume.get("generation", {})
     sources = meta.get("sources", [])
-    try:
-        return (
-            resume_template_current(resume)
-            and meta.get("jdHash") == fingerprint(job_context(job))
-            and resume.get("identityHash")
-            == fingerprint({k: v for k, v in profile.items() if k != "facts"})
-            and len(sources) == 2
-            and all(
-                hashlib.sha256(Path(s["source"]).read_bytes()).hexdigest() == s["hash"]
-                for s in sources
-            )
-        )
-    except OSError:
+    if meta.get("jdHash") != fingerprint(job_context(job)):
         return False
+    if meta.get("templateVersion") == LIBRARY_TEMPLATE_VERSION:
+        return (
+            bool(sources)
+            and meta.get("libraryRevision") == profile.get("libraryRevision")
+            and all(library_source_current(source) for source in sources)
+        )
+    return (
+        resume_template_current(resume)
+        and resume.get("identityHash")
+        == fingerprint({k: v for k, v in profile.items() if k not in {"facts", "libraryRevision"}})
+        and len(sources) == 2
+        and all(library_source_current(source) for source in sources)
+    )
 
 
 def resume_html(markdown: str, *, compact: int = 0) -> str:

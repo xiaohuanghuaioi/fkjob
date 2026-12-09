@@ -10,25 +10,8 @@ from typing import Any
 
 from app.domain.tailoring import evidence_strength, job_focus
 
-# Explicit scope: never treat interview notes or arbitrary misc files as personal work.
-REPORTS = {
-    "fact_pdfapp_front": ["02-PDF2Skills与PDF2App.md"],
-    "fact_pdfapp_backend": ["17-Skills2App后端-PDF2App构建与Runtime平台.md"],
-    "fact_phoenix": ["18-Phoenix-结构化提取与程序自优化平台.md"],
-    "fact_phoenix_evidence": ["18-Phoenix-结构化提取与程序自优化平台.md"],
-    "fact_pdf_platform": ["01-文档解析与OCR平台.md"],
-    "fact_deploy": ["14-研发协作与交付推进.md"],
-    "fact_banking": ["05-宁波银行产品参数.md", "06-宁波银行定期报告.md"],
-    "fact_rag": ["15-知识库平台.md"],
-    "fact_ai_coding": ["14-研发协作与交付推进.md"],
-    "fact_game_pipeline": [
-        "02-PDF2Skills与PDF2App.md",
-        "16-ToSkill后端-文档转Skills知识生产.md",
-        "17-Skills2App后端-PDF2App构建与Runtime平台.md",
-    ],
-}
-PROMPT_VERSION = 7
-PROJECT_HANDBOOK = "林志意-项目经历与技术栈总表.md"
+PROMPT_VERSION = 8
+PROJECT_HANDBOOK = "project-handbook.md"
 
 
 class GreetingSuperseded(ValueError):
@@ -58,7 +41,7 @@ def handbook_context(
         return None
     if not path.resolve().is_relative_to(root.resolve()):
         raise ValueError("项目总表必须位于已配置的报告目录内")
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     digest = hashlib.sha256(text.encode()).hexdigest()
     sections = list(re.finditer(r"(?m)^## (P\d+ .+)$", text))
     if not sections:
@@ -69,20 +52,32 @@ def handbook_context(
         end = sections[index + 1].start() if index + 1 < len(sections) else len(text)
         excerpt = text[match.end() : end].strip()
         names = re.findall(r"\]\(projects/([^()\n]+\.md)\)", excerpt)
-        # Each entry has one source project. Never attach another project's fact IDs.
-        if len(names) != 1 or names[0] in excluded or names[0] not in owners:
+        # Keep technical caveats available for verification, separate from the
+        # plain-language project description used to compose the greeting.
+        parts = re.split(r"(?m)^### 核验备注\s*$", excerpt, maxsplit=1)
+        excerpt = parts[0].strip()
+        project_boundary = parts[1].strip() if len(parts) > 1 else ""
+        # A curated project may cite several reports, including supplemental reading.
+        # Only confirmed sources supply personal fact IDs; explicit exclusions still
+        # block the entry because its combined excerpt cannot be safely split by source.
+        names = list(dict.fromkeys(names))
+        confirmed = [name for name in names if name in owners]
+        if not confirmed or any(name in excluded for name in names):
             continue
-        name = names[0]
+        fact_ids = list(dict.fromkeys(id for name in confirmed for id in owners[name]))
         rows.append(
             {
                 "id": "report_" + fingerprint([PROJECT_HANDBOOK, digest, match[1]])[:16],
                 "source": str(path),
                 "section": match[1],
                 "excerpt": excerpt,
-                "boundary": boundary if not rows else "",
+                "boundary": "\n\n".join(
+                    part for part in (boundary if not rows else "", project_boundary) if part
+                ),
                 "hash": digest,
-                "factIds": owners[name],
-                "projectReport": name,
+                "factIds": fact_ids,
+                "projectReport": confirmed[0],
+                "projectReports": confirmed,
             }
         )
     return rows
@@ -91,13 +86,18 @@ def handbook_context(
 def report_context(
     root: Path, job: dict[str, Any], facts: list[dict[str, Any]], *, limit: int = 10
 ) -> list[dict[str, Any]]:
+    from app.domain.library import evidence_context
+
+    library = evidence_context(facts, job)
+    mapping = root / "fact-reports.json"
+    reports = json.loads(mapping.read_text(encoding="utf-8")) if mapping.is_file() else {}
     owners: dict[str, list[str]] = {}
     excluded_reports = {
         f["reportFile"] for f in facts if f.get("reportFile") and f["status"] != "confirmed"
     }
     for fact in facts:
         if fact["status"] == "confirmed":
-            names = REPORTS.get(fact["id"], [])
+            names = reports.get(fact["id"], [])
             if fact.get("reportFile"):
                 path = root / "projects" / fact["reportFile"]
                 if (
@@ -112,7 +112,7 @@ def report_context(
 
     handbook = handbook_context(root, owners, excluded_reports)
     if handbook is not None:
-        return handbook
+        return library + handbook
 
     def terms(text: str) -> set[str]:
         found = set(re.findall(r"[a-z][a-z0-9+#.-]{1,}|[\u4e00-\u9fff]{2,}", text.lower()))
@@ -136,7 +136,7 @@ def report_context(
         path = root / "projects" / name
         if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
             continue
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         digest = hashlib.sha256(text.encode()).hexdigest()
         headings: list[tuple[int, str, bool]] = []
         for part in re.split(r"(?m)^(#{1,4} .+)$", text):
@@ -249,7 +249,7 @@ def report_context(
             break
         selected.append(row)
         per_report[row["source"]] += 1
-    return selected
+    return library + selected
 
 
 def refresh_template(job: dict[str, Any], profile: dict[str, Any]) -> None:
@@ -267,21 +267,24 @@ def model_draft_current(job: dict[str, Any], profile: dict[str, Any]) -> bool:
 
 def greeting_ready(job: dict[str, Any]) -> bool:
     """Saved text is sendable regardless of the prompt used to generate it."""
-    return bool(job.get("greeting", "").strip()) and job.get("greetingMeta", {}).get(
-        "method"
-    ) in {"model", "manual"}
+    return bool(job.get("greeting", "").strip()) and job.get("greetingMeta", {}).get("method") in {
+        "model",
+        "manual",
+    }
 
 
 def generation_current(job: dict[str, Any], profile: dict[str, Any], meta: dict[str, Any]) -> bool:
     if meta.get("method") != "model":
         return True
+    from app.domain.library import library_source_current
+
     facts = {f["id"]: fingerprint(f) for f in profile["facts"] if f["status"] == "confirmed"}
     return (
         meta.get("jdHash") == fingerprint(job_context(job))
-        and all(facts.get(id) == digest for id, digest in meta.get("factHashes", {}).items())
-        and all(
-            Path(r["source"]).is_file()
-            and hashlib.sha256(Path(r["source"]).read_bytes()).hexdigest() == r["hash"]
-            for r in meta.get("sources", [])
+        and (
+            "libraryRevision" not in meta
+            or meta["libraryRevision"] == profile.get("libraryRevision")
         )
+        and all(facts.get(id) == digest for id, digest in meta.get("factHashes", {}).items())
+        and all(library_source_current(r) for r in meta.get("sources", []))
     )

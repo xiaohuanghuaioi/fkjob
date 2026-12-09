@@ -37,7 +37,7 @@ class BrowserPage:
     async def close(self):
         self.closed = True
 
-    async def evaluate(self, _expression, args=None):
+    async def evaluate(self, _expression, args=None, **_):
         if args is None:
             return None
         if args[0] == "session":
@@ -84,6 +84,20 @@ def test_search_resume_navigation_only_reuses_matching_boss_results(cursor, page
     assert parse_qs(urlparse(url).query).get("page") == ([page] if page else None)
 
 
+def test_search_url_carries_native_boss_filters_and_rejects_unfiltered_cursor():
+    from urllib.parse import parse_qs, urlparse
+
+    from app.infra.boss_browser import BossBrowser
+
+    args = {"query": "前端", "bossFilters": {"salary": "406", "scale": "304,305,306"}}
+    url = BossBrowser._search_url(args, "101020100")
+    query = parse_qs(urlparse(url).query)
+    assert query["salary"] == ["406"]
+    assert query["scale"] == ["304,305,306"]
+    old = {"url": "https://www.zhipin.com/web/geek/jobs?query=前端&city=101020100&page=3"}
+    assert "page=3" not in BossBrowser._search_url(args, "101020100", old)
+
+
 async def test_group_search_tabs_preserve_position_across_rotation_and_detail_reads(tmp_path):
     container = await build_container(Settings(data_dir=tmp_path))
     browser = container.boss_browser
@@ -113,7 +127,7 @@ async def test_group_search_tabs_preserve_position_across_rotation_and_detail_re
 
 
 @pytest.mark.parametrize("navigate", [False, True])
-async def test_new_search_navigation_cannot_also_scroll_in_the_same_read(
+async def test_new_search_navigation_allows_paced_scrolls_in_the_same_read(
     tmp_path, monkeypatch, navigate
 ):
     container = await build_container(Settings(data_dir=tmp_path))
@@ -132,14 +146,33 @@ async def test_new_search_navigation_cannot_also_scroll_in_the_same_read(
     monkeypatch.setattr(browser, "_wait_content", AsyncMock())
     monkeypatch.setattr(browser, "_collect_search", collect)
     monkeypatch.setattr(
-        container.jobs, "search_plan", AsyncMock(return_value={"maxJobs": 30})
+        container.jobs,
+        "search_plan",
+        AsyncMock(return_value={"maxJobs": 30, "bossFilters": {"salary": "406"}}),
     )
     monkeypatch.setattr(container.jobs, "command_result", AsyncMock(return_value=[]))
     try:
         await browser._execute(command)
         assert nav.await_count == int(navigate)
+        if navigate:
+            assert "salary=406" in nav.await_args.args[1]
         plan = collect.await_args.args[2]
-        assert plan.get("maxPages") == (1 if navigate else None)
+        assert plan.get("maxPages") is None
+    finally:
+        await container.db.close()
+
+
+async def test_search_budget_reaches_chrome_evaluation_without_changing_other_actions(tmp_path):
+    container = await build_container(Settings(data_dir=tmp_path))
+    browser = container.boss_browser
+    page = BrowserPage()
+    page.evaluate = AsyncMock(side_effect=[None, {"ok": True}, None, {"ok": True}])
+    try:
+        await browser._invoke("search", {"maxPages": 20}, page)
+        await browser._invoke("detail", {}, page)
+        search_eval, detail_eval = page.evaluate.await_args_list[1::2]
+        assert search_eval.kwargs["timeout"] >= 20 * (40 + 5)
+        assert "timeout" not in detail_eval.kwargs
     finally:
         await container.db.close()
 
@@ -207,6 +240,34 @@ async def test_search_tab_reuse_requires_matching_search_city_and_query(tmp_path
         reused, navigate = await browser._search_execution_page(command)
         assert reused is page and navigate
         assert len(browser._context.pages) == 2
+    finally:
+        await container.db.close()
+
+
+async def test_search_tab_reuse_requires_requested_salary_and_scale_filters(tmp_path):
+    container = await build_container(Settings(data_dir=tmp_path))
+    browser = container.boss_browser
+    browser._context = BrowserContext()
+    browser._page = browser._context.pages[0]
+    command = {
+        "taskId": "run",
+        "args": {
+            "groupId": "frontend",
+            "queryIndex": 0,
+            "query": "前端",
+            "city": "上海",
+            "bossFilters": {"salary": "406", "scale": "304,305,306"},
+        },
+    }
+    try:
+        page, navigate = await browser._search_execution_page(command)
+        assert navigate
+        page.url = browser._search_url(command["args"], "101020100")
+        _, navigate = await browser._search_execution_page(command)
+        assert not navigate
+        page.url += "&salary=405"
+        _, navigate = await browser._search_execution_page(command)
+        assert navigate
     finally:
         await container.db.close()
 
@@ -389,6 +450,69 @@ async def test_failed_launch_never_marks_connected_and_can_retry(tmp_path, monke
         assert not container.jobs.bridge_state()["connected"]
         await container.boss_browser.connect()
         await until(lambda: launch.call_count == 2)
+    finally:
+        await container.boss_browser.disconnect()
+        await container.db.close()
+
+
+async def test_reconnect_waits_for_failed_worker_cleanup_instead_of_reusing_it(
+    tmp_path, monkeypatch
+):
+    chrome = tmp_path / "chrome"
+    chrome.touch()
+    container = await build_container(Settings(data_dir=tmp_path, chrome_path=str(chrome)))
+    launch = AsyncMock(side_effect=RuntimeError("browser unavailable"))
+    cleaning, release = asyncio.Event(), asyncio.Event()
+    original = container.jobs.refresh_browser_tasks
+
+    @asynccontextmanager
+    async def driver(profile, **options):
+        yield await launch(profile, **options)
+
+    async def cleanup():
+        cleaning.set()
+        await release.wait()
+        await original()
+
+    monkeypatch.setattr("app.infra.boss_browser.launch_chrome", driver)
+    monkeypatch.setattr(container.jobs, "refresh_browser_tasks", cleanup)
+    try:
+        await container.boss_browser.connect()
+        await asyncio.wait_for(cleaning.wait(), timeout=3)
+        reconnect = asyncio.create_task(container.boss_browser.connect())
+        await asyncio.sleep(0)
+        assert launch.call_count == 1
+        assert not reconnect.done()
+        release.set()
+        await asyncio.wait_for(reconnect, timeout=3)
+        await until(lambda: launch.call_count == 2)
+    finally:
+        release.set()
+        await container.boss_browser.disconnect()
+        await container.db.close()
+
+
+async def test_launch_error_preserves_actionable_chrome_reason(tmp_path, monkeypatch):
+    from app.infra.chrome import ChromeError
+
+    chrome = tmp_path / "chrome"
+    chrome.touch()
+    container = await build_container(Settings(data_dir=tmp_path, chrome_path=str(chrome)))
+    message = "专用 Chrome 仍在运行但暂时无法连接，请关闭 FKJOB 专用窗口后重试"
+
+    @asynccontextmanager
+    async def driver(*_, **__):
+        raise ChromeError(message)
+        yield
+
+    monkeypatch.setattr("app.infra.boss_browser.launch_chrome", driver)
+    try:
+        await container.boss_browser.connect()
+        await until(lambda: container.boss_browser.state()["status"] == "error")
+        state = container.boss_browser.state()
+        assert state["message"] == message
+        assert state["diagnostics"]["probeError"] == "ChromeError"
+        assert not state["connected"]
     finally:
         await container.boss_browser.disconnect()
         await container.db.close()

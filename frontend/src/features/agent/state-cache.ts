@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { reconcileQuota } from './quota';
+
 import type {
   AgentMessage,
   Command,
@@ -12,7 +12,9 @@ import type {
   StateUpdate,
   Task,
   Transcript,
-} from '../../../shared/types';
+} from '@shared/types';
+
+import { reconcileQuota } from './quota';
 
 function merge<T extends { id: string }>(rows: T[], patch: StatePatch): T[] {
   const at = rows.findIndex(row => row.id === patch.id);
@@ -156,6 +158,10 @@ export function applyState(
                   : ({ ...next.contactLimit, ...patch.data } as ContactLimit);
           }
           break;
+        case 'command':
+        case 'message':
+          // These patch kinds update the command/message caches below.
+          break;
       }
     }
     const taskIds = new Set(next.tasks.map(task => task.id));
@@ -200,7 +206,11 @@ export function applyState(
       return patchTranscript(previous, update);
     });
   }
-  const commands = patches.filter(patch => patch.kind === 'command');
+  const commands = patches.filter(
+    patch =>
+      patch.kind === 'command' &&
+      (!patch.replace || patch.data.type === 'greet' || patch.data.type === 'resume'),
+  );
   if (commands.length)
     client.setQueryData<{ commands: Command[] }>(['commands'], previous =>
       previous

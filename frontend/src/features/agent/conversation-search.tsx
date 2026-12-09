@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
+
+import { useQuery } from '@tanstack/react-query';
 import {
   ArrowDown,
   ArrowUp,
@@ -7,7 +9,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
+
 import {
   Dialog,
   DialogClose,
@@ -24,7 +26,8 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { api, time } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import type { Mode } from '../../../shared/types';
+
+import type { Mode } from '@shared/types';
 
 interface SearchResult {
   id: string;
@@ -183,54 +186,55 @@ export function ConversationSearch({
           aria-label="搜索结果"
           aria-busy={waiting}
         >
-          {waiting && (
+          {waiting ? (
             <div className="conversation-search-loading">
               <Skeleton className="h-11 w-full" />
               <Skeleton className="h-11 w-full" />
               <Skeleton className="h-11 w-full" />
             </div>
-          )}
-          {!waiting &&
-            results.map((result, index) => (
-              <button
-                key={result.id}
-                id={`${listId}-${result.id}`}
-                type="button"
-                role="option"
-                aria-selected={index === active}
-                tabIndex={-1}
-                className={cn(
-                  'conversation-search-result',
-                  index === active && 'is-active',
-                )}
-                onMouseEnter={() => setActive(index)}
-                onClick={() => choose(result.id)}
-              >
-                <MessageSquare aria-hidden="true" />
-                <span className="conversation-search-result-copy">
-                  <strong>{highlight(result.title)}</strong>
-                  <span>{highlight(result.snippet)}</span>
-                </span>
-                <time dateTime={result.updatedAt}>{time(result.updatedAt)}</time>
-              </button>
-            ))}
-          {!waiting && !results.length && (
+          ) : null}
+          {!waiting
+            ? results.map((result, index) => (
+                <button
+                  key={result.id}
+                  id={`${listId}-${result.id}`}
+                  type="button"
+                  role="option"
+                  aria-selected={index === active}
+                  tabIndex={-1}
+                  className={cn(
+                    'conversation-search-result',
+                    index === active && 'is-active',
+                  )}
+                  onMouseEnter={() => setActive(index)}
+                  onClick={() => choose(result.id)}
+                >
+                  <MessageSquare aria-hidden="true" />
+                  <span className="conversation-search-result-copy">
+                    <strong>{highlight(result.title)}</strong>
+                    <span>{highlight(result.snippet)}</span>
+                  </span>
+                  <time dateTime={result.updatedAt}>{time(result.updatedAt)}</time>
+                </button>
+              ))
+            : null}
+          {!waiting && !results.length ? (
             <div className="conversation-search-empty">
               {search.isError
                 ? '搜索暂时不可用，请稍后重试'
                 : debounced
                   ? '没有找到匹配的对话'
                   : '还没有历史对话'}
-              {search.isError && (
+              {search.isError ? (
                 <button
                   className="conversation-search-retry"
                   onClick={() => void search.refetch()}
                 >
                   重试
                 </button>
-              )}
+              ) : null}
             </div>
-          )}
+          ) : null}
         </div>
         <div className="conversation-search-hint" aria-hidden="true">
           <span>

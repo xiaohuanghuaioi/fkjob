@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.matching import recipient
-from app.infra.db import event, get, items, now, put
+from app.infra.db import command_items, event, get, now, put
 
 
 def public(batch: dict[str, Any]) -> dict[str, Any]:
@@ -144,9 +144,7 @@ async def update_command(session: AsyncSession, command: dict[str, Any]) -> None
 
 async def recover(session: AsyncSession) -> None:
     """Old commands have no request boundary; show them explicitly as historical records."""
-    commands = [
-        command for command in await items(session, "command") if command["type"] == "greet"
-    ]
+    commands = await command_items(session, types=("greet",))
     groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for command in commands:
         if command.get("contactBatchId"):

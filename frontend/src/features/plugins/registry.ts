@@ -26,6 +26,23 @@ export const plugins = [
       '帮我找上海 22-30K 的 React 前端岗位，优先需要 TypeScript 的团队',
     ],
   },
+  {
+    id: 'liepin',
+    name: '猎聘',
+    mark: '猎',
+    keywords: 'liepin 猎聘 招聘 找工作',
+    summary: '连接猎聘，在对话里搜索和筛选岗位。',
+    description:
+      '在专用 Chrome 窗口登录猎聘后，从 FKJOB 对话发起搜索。岗位结果保存在当前对话。',
+    kind: 'browser',
+    website: 'https://www.liepin.com/zhaopin/?init=1',
+    capabilities: [
+      ['一键连接', '首次在专用窗口登录，后续复用本机登录状态。'],
+      ['岗位搜索', '按对话中的城市、方向和薪资筛选猎聘职位列表。'],
+      ['查看职位', '从结果打开猎聘原始岗位，查看完整 JD、联系招聘方或投递。'],
+    ],
+    prompts: ['在猎聘找上海 25–40K 的全栈和 AI 应用工程师岗位'],
+  },
 ] as const;
 
 export type JobPlugin = (typeof plugins)[number];

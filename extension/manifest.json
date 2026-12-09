@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FKJOB · 求职执行器",
-  "version": "0.1.0",
-  "description": "连接本地求职工作台，读取 BOSS 岗位与会话，执行已创建的沟通任务。",
+  "version": "0.2.0",
+  "description": "连接本地求职工作台，处理 BOSS 求职任务，导入当前猎聘页面的职位。",
   "permissions": ["storage", "activeTab", "scripting", "alarms"],
   "host_permissions": ["https://www.zhipin.com/*", "https://zhipin.com/*", "http://127.0.0.1:4318/*", "http://localhost:4318/*"],
   "background": {"service_worker": "worker.js"},

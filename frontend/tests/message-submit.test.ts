@@ -1,7 +1,8 @@
 import { QueryClient } from '@tanstack/react-query';
 import { afterEach, expect, it, vi } from 'vitest';
-import { submitMessage, messageIds } from '../src/features/agent/message-submit';
+
 import type { MessageInput, Transcript } from '../shared/types';
+import { submitMessage, messageIds } from '../src/features/agent/message-submit';
 
 const input: MessageInput = {
   requestId: 'request_fixture_001',
@@ -23,6 +24,16 @@ const transcript = (client: QueryClient, value = input) =>
     messageIds(value).conversationId,
   ]) as Transcript;
 afterEach(() => vi.unstubAllGlobals());
+
+it('retains the selected plugin in optimistic conversation state and submission retries', async () => {
+  const client = new QueryClient();
+  const selected: MessageInput = { ...input, connector: 'liepin' };
+  const request = vi.fn().mockRejectedValue(new Error('offline'));
+  await submitMessage(client, selected, request);
+  expect(request).toHaveBeenCalledWith('/messages', selected);
+  expect(transcript(client).connector).toBe('liepin');
+  expect(transcript(client).messages[1].retryInput?.connector).toBe('liepin');
+});
 
 it('renders user message immediately before HTTP acknowledgement and preserves the pending reply', async () => {
   const client = new QueryClient();

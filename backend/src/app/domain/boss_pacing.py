@@ -14,11 +14,15 @@ def policy(config: Settings) -> dict[str, Any]:
         "sendIntervalSeconds": config.boss_send_interval_seconds,
         "restEvery": config.boss_rest_every,
         "restSeconds": config.boss_rest_seconds,
+        "readRestSeconds": config.boss_search_rest_seconds,
+        "readRestVariationRatio": config.boss_read_rest_variation_ratio,
+        "greetRestSeconds": config.boss_greeting_rest_seconds,
+        "greetWaitVariationRatio": config.boss_greet_wait_variation_ratio,
         "scrollIntervalMs": int(config.boss_read_step_seconds * 1000),
         "waitVariationRatio": config.boss_wait_variation_ratio,
-        # One queued read may consume at most one additional list load. A
-        # batch's internal pagination must not bypass persisted rest accounting.
-        "maxSearchLoadActions": 1,
+        # Several list loads may happen in one search command. Every load is
+        # still gated by the persisted interval.
+        "maxSearchLoadActions": config.boss_search_max_load_actions,
     }
 
 
@@ -28,6 +32,8 @@ def enabled(config: Settings) -> bool:
             config.boss_read_interval_seconds,
             config.boss_send_interval_seconds,
             config.boss_rest_seconds,
+            config.boss_search_rest_seconds,
+            config.boss_greeting_rest_seconds,
         )
     )
 
@@ -49,18 +55,33 @@ def window(
     state = dict(saved or {})
     stamp = datetime.fromisoformat(clock)
     count = state.get("burstCount", 0)
+    # An existing burst keeps the longest rest required by any of its actions.
+    # Older records used the shared rest for every action.
+    burst_rest = state.get("burstRestSeconds", config.boss_rest_seconds if count else 0)
+    ratio = config.boss_wait_variation_ratio
+    burst_rest_max = state.get("burstRestMaxSeconds", burst_rest * (1 + ratio))
     if not finished:
         # An actual break already taken counts as a rest; account switches and
         # task switches do not reset this device-wide counter.
         previous = state.get("lastCompletedAt")
-        if (
-            previous
-            and (stamp - datetime.fromisoformat(previous)).total_seconds()
-            >= config.boss_rest_seconds
-        ):
+        if previous and (stamp - datetime.fromisoformat(previous)).total_seconds() >= burst_rest:
             count = 0
+            burst_rest = 0
+            burst_rest_max = 0
         count += 1
-    rest_due = count >= config.boss_rest_every and config.boss_rest_seconds > 0
+    if action == "greet":
+        action_rest = config.boss_greeting_rest_seconds
+        ratio = config.boss_greet_wait_variation_ratio
+        rest_ratio = ratio
+    elif action in {"search", "detail"}:
+        action_rest = config.boss_search_rest_seconds
+        rest_ratio = config.boss_read_rest_variation_ratio
+    else:
+        action_rest = config.boss_rest_seconds
+        rest_ratio = ratio
+    burst_rest = max(burst_rest, action_rest)
+    burst_rest_max = max(burst_rest_max, action_rest * (1 + rest_ratio))
+    rest_due = count >= config.boss_rest_every and burst_rest > 0
     base = (
         config.boss_send_interval_seconds
         if action in {"greet", "resume"}
@@ -69,19 +90,19 @@ def window(
 
     # Choose once per operation and persist the choice. Reading the countdown,
     # duplicate receipts and restart recovery cannot reroll the waiting period.
-    def choose(seconds: float) -> float:
-        if not seconds or not config.boss_wait_variation_ratio:
-            return seconds
-        return round(random.uniform(seconds, seconds * (1 + config.boss_wait_variation_ratio)), 3)
+    def choose(minimum: float, maximum: float) -> float:
+        if maximum == minimum:
+            return minimum
+        return round(random.uniform(minimum, maximum), 3)
 
     if not finished or "operationIntervalSeconds" not in state:
-        state["operationIntervalSeconds"] = choose(base)
-        state["operationRestSeconds"] = choose(config.boss_rest_seconds) if rest_due else 0
+        state["operationIntervalSeconds"] = choose(base, base * (1 + ratio))
+        state["operationRestSeconds"] = choose(burst_rest, burst_rest_max) if rest_due else 0
     gap = max(base, state["operationIntervalSeconds"])
     # Set a minimum at lease time too, so a process restart cannot erase it.
     # The complete rest starts after the operation has actually finished.
     if finished and rest_due:
-        gap = max(gap, config.boss_rest_seconds, state.get("operationRestSeconds", 0))
+        gap = max(gap, burst_rest, state.get("operationRestSeconds", 0))
     after = (stamp + timedelta(seconds=gap)).isoformat()
     if state.get("nextAllowedAt") and datetime.fromisoformat(
         state["nextAllowedAt"]
@@ -91,6 +112,8 @@ def window(
         id="boss_pacing",
         nextAllowedAt=after,
         burstCount=0 if finished and rest_due else count,
+        burstRestSeconds=0 if finished and rest_due else burst_rest,
+        burstRestMaxSeconds=0 if finished and rest_due else burst_rest_max,
         reason="rest" if finished and rest_due else "interval",
     )
     if finished:

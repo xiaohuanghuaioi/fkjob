@@ -1,9 +1,11 @@
 import type { QueryClient } from '@tanstack/react-query';
-import type { Dashboard, Mode, Resume } from '../../shared/types';
 
-// Matches backend domain/resume_template.py TEMPLATE_VERSION.
+import type { Dashboard, Mode, Resume } from '@shared/types';
+
+// Matches the supported versions in backend domain/resume_template.py.
 export const usesBaseResume = (resume?: Resume) =>
-  resume?.generation?.templateVersion === 1;
+  resume?.generation?.templateVersion === 1 ||
+  resume?.generation?.templateVersion === 2;
 
 export function cacheResumeResult(client: QueryClient, mode: Mode, resume: Resume) {
   const saved = { ...resume };
@@ -26,7 +28,8 @@ export function cacheResumeResult(client: QueryClient, mode: Mode, resume: Resum
 }
 
 export function resumeChanges(resume?: Resume): string {
-  if (!usesBaseResume(resume)) return '旧版简历，请在岗位中按14号底稿重新生成。';
+  if (resume?.generation?.templateVersion === 2) return '根据资料库和岗位 JD 生成';
+  if (!usesBaseResume(resume)) return '旧版简历，请在岗位中重新生成。';
   const selection = resume?.generation?.selection;
   if (!selection) return '正在按14号底稿选择项目，保留 Phoenix 和 PDF2App。';
   const projects = [

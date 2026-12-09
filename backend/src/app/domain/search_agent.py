@@ -18,7 +18,8 @@ from langgraph.types import Command, interrupt
 from app.ai.search_tools import FinishSearch, SearchBatch
 from app.ai.tool_responses import ToolResponseError, trim_tool_history
 from app.domain.schemas import SearchPlan
-from app.infra.db import event, get, items, now, put, require
+from app.infra.db import command_items, event, get, items, now, put, require, trace
+from app.infra.diagnostics import error_details
 
 if TYPE_CHECKING:
     from app.domain.service import JobService
@@ -64,7 +65,7 @@ class SearchAgent:
                 raise AgentStopped()
             plan = SearchPlan.model_validate(task["searchPlan"])
             search = await require(s, "search_state", task["id"])
-            commands = [c for c in await items(s, "command") if c["taskId"] == task["id"]]
+            commands = await command_items(s, task_id=task["id"], types=("search", "detail"))
             searches = sorted(
                 (c for c in commands if c["type"] == "search"), key=lambda c: c["createdAt"]
             )
@@ -88,12 +89,18 @@ class SearchAgent:
             ]
             cycle_start = state.get("cycleStartSearchCount", 0)
             cycle_batches = max(0, len(searches) - cycle_start)
+            active = self.jobs.search.active_path(search)
             observation = {
                 "request": task["prompt"],
                 "hardPlan": task["searchPlan"],
                 "epoch": task.get("agentEpoch", 0),
                 "progress": progress,
                 "allowedGroups": [g.id for g in self.jobs.search.allowed_groups(plan, search)],
+                "lockedPath": (
+                    {"groupId": active["groupId"], "query": active["query"]}
+                    if active and not active.get("deferred") and not self.jobs.search.rotates(plan)
+                    else None
+                ),
                 "recommendedQueries": {
                     g.id: choice["query"]
                     for g in plan.groups
@@ -127,6 +134,7 @@ class SearchAgent:
                 "batchesRemaining": max(0, MAX_ROUNDS - cycle_batches),
             }
         history = list(state.get("history", []))
+        await self.jobs.db.trace(task["id"], "agent.observation", {"observation": observation})
         if state.get("phase") == "waiting":
             decision = state["decision"]
             history.extend(self.tool_result(decision, observation["lastBatch"]))
@@ -156,6 +164,41 @@ class SearchAgent:
         async with self.jobs.db.transaction() as s:
             task = await require(s, "task", task_id)
             self.check_current(task, state)
+            if path := state["observation"].get("lockedPath"):
+                arguments = {**path, "reason": "从已保存的位置继续读取当前搜索结果"}
+                call_id = f"continue-{task_id}-{state['round']}"
+                trace(
+                    s,
+                    task_id,
+                    "agent.decision",
+                    {
+                        "source": "saved_path",
+                        "arguments": arguments,
+                        "round": state["round"],
+                        "epoch": task.get("agentEpoch", 0),
+                    },
+                )
+                return {
+                    "attempts": state.get("attempts", 0) + 1,
+                    "phase": "act",
+                    "decision": {
+                        "name": "search_jobs",
+                        "arguments": arguments,
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search_jobs",
+                                        "arguments": json.dumps(arguments, ensure_ascii=False),
+                                    },
+                                }
+                            ],
+                        },
+                    },
+                }
             task.update(
                 status="in_progress",
                 stage="agent",
@@ -164,6 +207,18 @@ class SearchAgent:
             )
             await put(s, "task", task)
             settings = await require(s, "meta", "settings")
+            trace(
+                s,
+                task_id,
+                "agent.model_input",
+                {
+                    "model": settings["model"],
+                    "observation": state["observation"],
+                    "history": state.get("history", []),
+                    "round": state["round"],
+                    "epoch": task.get("agentEpoch", 0),
+                },
+            )
         # Never await a remote model while holding the serialized SQLite writer.
         start = time.monotonic()
         try:
@@ -195,6 +250,19 @@ class SearchAgent:
         async with self.jobs.db.transaction() as s:
             task = await require(s, "task", task_id)
             self.check_current(task, state)
+            trace(
+                s,
+                task_id,
+                "agent.decision",
+                {
+                    "source": "model",
+                    "output": decision,
+                    "durationMs": duration,
+                    "round": state["round"],
+                    "attempt": attempt,
+                    "epoch": task.get("agentEpoch", 0),
+                },
+            )
             await put(
                 s,
                 "agent_call",
@@ -286,7 +354,7 @@ class SearchAgent:
                 ):
                     raise ValueError(
                         "部分搜索页无法继续推进，只能说明当前路径受阻，不能认定没有岗位；"
-                        "请换其他方向或有实际区别的新搜索词继续"
+                        "请等待页面恢复或用户明确要求切换"
                     )
                 if any(
                     self.jobs.search.has_unexhausted_query(group, search)
@@ -295,6 +363,17 @@ class SearchAgent:
                     raise ValueError("仍有可用搜索方向或关键词，请继续搜索，不能提前结束")
                 return {"phase": "finish", "reason": finish.reason}
             except ValueError as exc:
+                trace(
+                    s,
+                    task["id"],
+                    "agent.tool_validation_error",
+                    {
+                        "decision": decision,
+                        "error": error_details(exc),
+                        "round": state["round"],
+                        "attempt": state["attempts"],
+                    },
+                )
                 feedback = str(exc)[:800]
                 event(s, task["id"], "agent.tool_rejected", feedback)
                 if state["attempts"] >= MAX_CORRECTIONS:
@@ -360,11 +439,11 @@ class SearchAgent:
                     or not self.jobs.bridge_state()["ready"]
                 ):
                     return
-                if any(
-                    c["taskId"] == task_id
-                    and c["type"] in {"search", "detail"}
-                    and c["status"] in {"queued", "leased", "failed"}
-                    for c in await items(s, "command")
+                if await command_items(
+                    s,
+                    task_id=task_id,
+                    types=("search", "detail"),
+                    statuses=("queued", "leased", "failed"),
                 ):
                     return
             try:
@@ -389,6 +468,9 @@ class SearchAgent:
                 return
             except Exception as exc:
                 logger.warning("Agent %s paused (%s)", task_id, type(exc).__name__)
+                await self.jobs.db.trace(
+                    task_id, "agent.error_detail", {"error": error_details(exc)}
+                )
                 async with self.jobs.db.transaction() as s:
                     current = await get(s, "task", task_id)
                     if current and current["status"] in ACTIVE:
@@ -412,13 +494,10 @@ class SearchAgent:
                 generation = self.jobs.db.generation
                 async with self.jobs.db.read() as s:
                     tasks = {t["id"]: t for t in await items(s, "task") if self.managed(t)}
-                    commands = await items(s, "command")
-                busy = {
-                    c["taskId"]
-                    for c in commands
-                    if c["type"] in {"search", "detail"}
-                    and c["status"] in {"queued", "leased", "failed"}
-                }
+                    commands = await command_items(
+                        s, types=("search", "detail"), statuses=("queued", "leased", "failed")
+                    )
+                busy = {c["taskId"] for c in commands}
                 for id, worker in list(running.items()):
                     if worker.done():
                         del running[id]

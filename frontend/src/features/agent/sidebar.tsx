@@ -1,6 +1,6 @@
 import {
   Search,
-  Inbox,
+  LibraryBig,
   SquarePen,
   Settings2,
   PanelLeftClose,
@@ -11,9 +11,9 @@ import {
   Trash2,
   Pencil,
 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
+
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -22,7 +22,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
-import type { Conversation, Dashboard } from '../../../shared/types';
+
+import type { Conversation, Dashboard } from '@shared/types';
 
 export function AgentSidebar({
   data,
@@ -34,8 +35,8 @@ export function AgentSidebar({
   onProfile,
   onClose,
   pluginsActive,
-  repliesActive,
-  onReplies,
+  libraryActive,
+  onLibrary,
   onPlugins,
   onDelete,
   onRename,
@@ -50,8 +51,8 @@ export function AgentSidebar({
   onProfile: () => void;
   onClose: () => void;
   pluginsActive: boolean;
-  repliesActive: boolean;
-  onReplies: () => void;
+  libraryActive: boolean;
+  onLibrary: () => void;
   onPlugins: () => void;
   onDelete: (conversation: Conversation) => void;
   onRename: (conversation: Conversation) => void;
@@ -92,7 +93,7 @@ export function AgentSidebar({
           variant="ghost"
           className="sidebar-new"
           aria-current={
-            !selected && !pluginsActive && !repliesActive ? 'page' : undefined
+            !selected && !pluginsActive && !libraryActive ? 'page' : undefined
           }
           onClick={onNew}
         >
@@ -111,22 +112,11 @@ export function AgentSidebar({
         <Button
           variant="ghost"
           className="sidebar-new"
-          aria-current={repliesActive ? 'page' : undefined}
-          onClick={onReplies}
+          aria-current={libraryActive ? 'page' : undefined}
+          onClick={onLibrary}
         >
-          <Inbox data-icon="inline-start" />
-          HR 回复
-          {!!data?.threads.filter(
-            t => t.unread && t.messages.some(m => m.role === 'recruiter'),
-          ).length && (
-            <Badge variant="secondary" className="ml-auto">
-              {
-                data.threads.filter(
-                  t => t.unread && t.messages.some(m => m.role === 'recruiter'),
-                ).length
-              }
-            </Badge>
-          )}
+          <LibraryBig data-icon="inline-start" />
+          资料库
         </Button>
       </div>
       <div className="history-label">最近对话</div>
@@ -173,7 +163,9 @@ export function AgentSidebar({
             </DropdownMenu>
           </div>
         ))}
-        {!conversations.length && <p className="history-empty">开始一段新的求职对话</p>}
+        {!conversations.length ? (
+          <p className="history-empty">开始一段新的求职对话</p>
+        ) : null}
       </nav>
       <div className="sidebar-footer">
         <DropdownMenu>

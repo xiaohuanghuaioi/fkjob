@@ -14,6 +14,7 @@ class Criteria(Input):
     salaryMin: float = Field(default=22, ge=0, le=300)
     salaryMax: float = Field(default=30, ge=0, le=300)
     salaryPolicy: Literal["overlap", "minimum"] = "overlap"
+    companySizeMin: int | None = Field(default=None, ge=1, le=1000000)
     budget: int = Field(default=150, ge=1, le=150)
     excludes: list[str] = Field(default_factory=list, max_length=30)
     keywords: list[str] = Field(default_factory=list, max_length=30)
@@ -51,9 +52,14 @@ class SearchGroup(Input):
 
 class SearchPlan(Input):
     city: str = Field(min_length=1, max_length=30)
+    companySizeMin: int | None = Field(default=None, ge=1, le=1000000)
     total: int = Field(ge=1, le=150, strict=True)
     groups: list[SearchGroup] = Field(min_length=1, max_length=5)
-    strategy: Literal["round_robin", "sequential"] = "round_robin"
+    strategy: Literal["round_robin", "sequential"] = "sequential"
+    rotationRequested: bool = Field(default=False, description="用户明确要求穿插或交替搜索")
+    listOnly: bool = Field(
+        default=False, description="用户明确要求先只收集岗位列表，不逐条读取完整 JD"
+    )
     batchSize: int = Field(default=10, ge=1, le=25, strict=True)
     excludeSeen: bool = True
     excludes: list[str] = Field(default_factory=list, max_length=30)
@@ -76,6 +82,7 @@ class SearchPlan(Input):
             salaryMin=min(item.salaryMin for item in groups),
             salaryMax=max(item.salaryMax for item in groups),
             salaryPolicy=group.salaryPolicy if group else "overlap",
+            companySizeMin=self.companySizeMin,
             budget=group.count if group else self.total,
             excludes=self.excludes,
             keywords=self.keywords,
@@ -85,8 +92,10 @@ class SearchPlan(Input):
 class TaskInput(Input):
     prompt: str = Field(min_length=2, max_length=3000)
     mode: Literal["live", "demo"] = "live"
+    connector: Literal["boss", "liepin"] | None = None
     criteria: Criteria | None = None
     conversationId: str | None = Field(None, max_length=100)
+    scheduledAt: str | None = Field(None, max_length=80)
 
 
 class MessageInput(TaskInput):
@@ -110,6 +119,7 @@ class JobInput(Input):
     platform: Literal["boss", "liepin", "51job", "manual"] = "boss"
     title: str = Field(min_length=1, max_length=300)
     company: str = Field(min_length=1, max_length=300)
+    companySizeText: str = Field(default="", max_length=80)
     city: str = Field(default="", max_length=300)
     salaryText: str = Field(default="", max_length=200)
     description: str = Field(default="", max_length=50000)
@@ -126,9 +136,17 @@ class ImportInput(Input):
     taskId: str | None = None
 
 
+class LiepinImportInput(Input):
+    jobs: list[JobInput] = Field(min_length=1, max_length=1000)
+
+
 class ContactInput(Input):
     jobIds: list[str] = Field(min_length=1, max_length=150)
     taskId: str | None = Field(None, max_length=100)
+
+
+class LiepinContactInput(Input):
+    jobId: str = Field(min_length=1, max_length=100)
 
 
 class GreetingBatchInput(Input):
@@ -145,9 +163,17 @@ class SettingsInput(Input):
     dailyBudget: int = Field(default=150, ge=1, le=150)
     monitorReplies: bool = False
     autoPrepareResume: bool = True
+    searchBatchReview: bool = False
     baseUrl: str = "https://api.deepseek.com/v1"
     model: str = Field("deepseek-flash", min_length=1, max_length=200)
     apiKey: str | None = Field(None, max_length=500)
+
+
+class SearchReviewInput(Input):
+    reviewId: str = Field(min_length=1, max_length=100)
+    choice: Literal["keep", "skip", "pause"]
+    selectedIds: list[str] | None = Field(default=None, max_length=150)
+    autoAcceptFuture: bool = False
 
 
 class FactInput(Input):
@@ -161,6 +187,7 @@ class ResultInput(Input):
     code: str | None = Field(None, max_length=80)
     message: str = Field(default="", max_length=2000)
     data: Any = None
+    observedData: list[dict[str, Any]] | None = Field(default=None, max_length=1000)
     meta: dict[str, Any] | None = None
 
 

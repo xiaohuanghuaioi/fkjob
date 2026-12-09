@@ -9,11 +9,13 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import (
     JSON,
+    Index,
     Integer,
     String,
     UniqueConstraint,
     delete,
     func,
+    literal_column,
     select,
     text,
 )
@@ -22,7 +24,9 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.schema import CreateIndex
 
+from app.infra.diagnostics import redact
 from app.infra.projection import public_record
 
 
@@ -49,6 +53,17 @@ class Record(Base):
     data: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
+# Keep the JSON paths literal so SQLite can use the expression indexes.
+COMMAND_STATUS = func.json_extract(Record.data, literal_column("'$.status'"))
+COMMAND_TASK = func.json_extract(Record.data, literal_column("'$.taskId'"))
+COMMAND_TYPE = func.json_extract(Record.data, literal_column("'$.type'"))
+COMMAND_INDEXES = (
+    Index("ix_records_kind_type", Record.kind, COMMAND_TYPE),
+    Index("ix_records_kind_status_type", Record.kind, COMMAND_STATUS, COMMAND_TYPE),
+    Index("ix_records_kind_task_type", Record.kind, COMMAND_TASK, COMMAND_TYPE),
+)
+
+
 class Event(Base):
     __tablename__ = "run_events"
     seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -56,6 +71,18 @@ class Event(Base):
     type: Mapped[str] = mapped_column(String)
     message: Mapped[str] = mapped_column(String)
     at: Mapped[str] = mapped_column(String)
+
+
+class RunTrace(Base):
+    __tablename__ = "run_traces"
+    __table_args__ = (Index("ix_run_traces_run_seq", "run_id", "seq"),)
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String)
+    command_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    attempt_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    step: Mapped[str] = mapped_column(String)
+    at: Mapped[str] = mapped_column(String)
+    data: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class Quota(Base):
@@ -177,6 +204,8 @@ class Database:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             await conn.run_sync(Base.metadata.create_all)
+            for index in COMMAND_INDEXES:
+                await conn.execute(CreateIndex(index, if_not_exists=True))
         async with self.read() as session:
             self.revision = await session.scalar(select(func.max(StateChange.seq))) or 0
 
@@ -258,6 +287,18 @@ class Database:
     async def close(self) -> None:
         await self.engine.dispose()
 
+    async def trace(
+        self,
+        run_id: str,
+        step: str,
+        data: dict[str, Any],
+        *,
+        command_id: str | None = None,
+        attempt_id: str | None = None,
+    ) -> None:
+        async with self.transaction() as session:
+            trace(session, run_id, step, data, command_id=command_id, attempt_id=attempt_id)
+
 
 async def get(s: AsyncSession, kind: str, id: str) -> dict[str, Any] | None:
     row = await s.get(Record, (kind, id))
@@ -276,6 +317,26 @@ async def items(s: AsyncSession, kind: str) -> list[dict[str, Any]]:
         copy.deepcopy(row.data)
         for row in (await s.scalars(select(Record).where(Record.kind == kind))).all()
     ]
+
+
+async def command_items(
+    s: AsyncSession,
+    *,
+    task_id: str | None = None,
+    statuses: tuple[str, ...] | None = None,
+    types: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Keep unrelated command history out of queue and search processing."""
+    stmt = select(Record.data).where(Record.kind == "command")
+    if task_id is not None:
+        stmt = stmt.where(COMMAND_TASK == task_id)  # noqa: SIM300 - typed SQL expression
+    if statuses is not None:
+        stmt = stmt.where(COMMAND_STATUS.in_(statuses))
+    if types is not None:
+        stmt = stmt.where(COMMAND_TYPE.in_(types))
+    # Keep the previous record order without making SQLite scan the primary
+    # index just to satisfy ORDER BY before it has filtered the history.
+    return sorted((await s.scalars(stmt)).all(), key=lambda command: command["id"])
 
 
 async def put(s: AsyncSession, kind: str, value: dict[str, Any]) -> None:
@@ -301,6 +362,40 @@ async def put(s: AsyncSession, kind: str, value: dict[str, Any]) -> None:
 
 def event(s: AsyncSession, run: str, type: str, message: str) -> None:
     s.add(Event(run_id=run, type=type, message=message, at=now()))
+    trace(s, run, type, {"message": message})
+
+
+def trace(
+    s: AsyncSession,
+    run: str,
+    step: str,
+    data: dict[str, Any],
+    *,
+    command_id: str | None = None,
+    attempt_id: str | None = None,
+) -> None:
+    s.add(
+        RunTrace(
+            run_id=run,
+            command_id=command_id,
+            attempt_id=attempt_id,
+            step=step,
+            at=now(),
+            data=redact(data),
+        )
+    )
+
+
+def trace_json(row: RunTrace) -> dict[str, Any]:
+    return {
+        "seq": row.seq,
+        "runId": row.run_id,
+        "commandId": row.command_id,
+        "attemptId": row.attempt_id,
+        "step": row.step,
+        "at": row.at,
+        "data": row.data,
+    }
 
 
 def event_json(e: Event) -> dict[str, Any]:

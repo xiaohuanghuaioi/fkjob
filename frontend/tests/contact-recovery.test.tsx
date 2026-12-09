@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ContactProgress } from '../src/features/agent/contact-progress';
+
 import type { Bridge, ContactBatch, Dashboard, Job } from '../shared/types';
+import { ContactProgress } from '../src/features/agent/contact-progress';
 
 afterEach(cleanup);
 
@@ -79,7 +80,10 @@ it('offers an explicit retry after a suitable job was confirmed unsent', () => {
   expect(screen.getByText('处理未发送记录').closest('details')?.open).toBe(true);
   expect(act).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: '重新打招呼' }));
-  expect(act).toHaveBeenCalledExactlyOnceWith('/contact', { jobIds: ['job'] });
+  expect(act).toHaveBeenCalledExactlyOnceWith('/contact', {
+    jobIds: ['job'],
+    taskId: 'task',
+  });
 });
 
 it('keeps excluded jobs out of retry even when their old receipt remains visible', () => {
@@ -93,4 +97,54 @@ it('keeps excluded jobs out of retry even when their old receipt remains visible
   );
   expect(screen.queryByRole('button', { name: '重新打招呼' })).toBeNull();
   expect(screen.getByText(/不在当前候选列表/)).toBeTruthy();
+});
+
+it('keeps Liepin recovery independent of BOSS quota, permission and automatic verification', () => {
+  const act = vi.fn().mockResolvedValue(null);
+  render(
+    <ContactProgress
+      batch={{ ...receipt('uncertain'), platform: 'liepin' }}
+      bridge={{ connected: false, armed: false } as Bridge}
+      quota={quota}
+      contactLimited
+      onJob={vi.fn()}
+      onRecheck={vi.fn()}
+      act={act}
+    />,
+  );
+  expect(screen.queryByText(/今日沟通/)).toBeNull();
+  expect(screen.queryByRole('button', { name: '自动核实发送结果' })).toBeNull();
+  expect(screen.queryByRole('link', { name: '打开 BOSS 聊天记录' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '已在猎聘发出' }));
+  expect(act).toHaveBeenCalledExactlyOnceWith(
+    '/commands/cmd/resolve',
+    { outcome: 'sent' },
+    expect.any(String),
+  );
+});
+
+it('allows Liepin retry without a BOSS connection or BOSS quota', () => {
+  const act = vi.fn().mockResolvedValue(null);
+  render(
+    <ContactProgress
+      batch={{ ...receipt('failed'), platform: 'liepin' }}
+      bridge={{ connected: false, armed: false } as Bridge}
+      jobs={[
+        {
+          id: 'job',
+          platform: 'liepin',
+          status: 'shortlisted',
+          match: { eligible: true },
+        } as Job,
+      ]}
+      contactLimited
+      onJob={vi.fn()}
+      act={act}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: '重新打招呼' }));
+  expect(act).toHaveBeenCalledExactlyOnceWith('/contact', {
+    jobIds: ['job'],
+    taskId: 'task',
+  });
 });
