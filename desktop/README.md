@@ -9,11 +9,17 @@
 | macOS Apple Silicon / Intel | 对应架构的 DMG | `~/Library/Application Support/FKJOB/workspace` |
 | Windows x64 | NSIS EXE | `%APPDATA%\FKJOB\workspace` |
 
+Windows 安装向导支持选择程序安装目录，可安装到 D 盘等其他位置。资料库、模型设置和任务记录仍保存在上表的用户数据目录，不随程序安装目录移动。
+
 当前构建用于内部试装。macOS 是临时签名，未提交 Apple 公证。Windows 安装程序未做发布签名。
 
-## GitHub Actions 构建
+## 构建与更新
 
-将代码提交到仓库后，在 **Actions → Build FKJOB desktop → Run workflow** 启动构建。也可以推送 `v*` 标签。每种架构在原生 runner 上构建内置 Python 后端并执行启动、访问校验、中文 Markdown 导入和关闭检查。从构建记录的 **Artifacts** 下载相应安装包。
+推送 `v*` 标签后，GitHub Actions 在原生 runner 构建 macOS 与 Windows 安装包，并创建 GitHub Release。Windows Release 同时包含 NSIS 安装包、`latest.yml` 和 blockmap。已安装 0.1.1 或更新版的 Windows 应用会定期检查 Release；有更新时先询问是否下载，下载完成后再询问是否现在重启安装。第一次从 0.1.0 升级到 0.1.1 需要手动下载并安装一次，因为旧版没有内置更新器。
+
+`workflow_dispatch` 可用于测试构建，构建结果在 Actions 的 **Artifacts** 中，不会创建 Release。正式发布时须先把 `desktop/package.json` 与 `desktop/package-lock.json` 的版本号同步升级，再提交代码并推送匹配的标签，例如 `v0.1.2`。标签版本必须与桌面应用版本一致。
+
+macOS 当前使用临时签名，自动更新未启用；发布 macOS 自动更新前需配置正式开发者签名和公证。
 
 ## 本地构建
 

@@ -3,7 +3,12 @@ import re
 import unicodedata
 from typing import Any
 
+from app.domain.connectors import BOSS_CITY_CODES, normalize_city
 from app.domain.schemas import Criteria
+
+CITY_NAMES = re.compile(
+    "|".join(re.escape(city) for city in sorted([*BOSS_CITY_CODES, "远程"], key=len, reverse=True))
+)
 
 ALIASES = {
     "React": ["react", "next.js", "nextjs"],
@@ -37,7 +42,9 @@ def parse_intent(text: str, previous: Criteria | None = None) -> Criteria:
         roles.append("全栈工程师")
     if not roles and re.search(r"后端|backend", text, re.I):
         roles.append("后端工程师")
-    city = re.search(r"上海|北京|深圳|杭州|广州|成都|南京|苏州|武汉|远程", text)
+    if not roles and re.search(r"测试|\bQA\b|质量保障", text, re.I):
+        roles.append("测试工程师")
+    city = CITY_NAMES.search(text)
     budget = re.search(r"(\d+)\s*(?:个|位|家|条)\s*(?:boss|招聘方|岗位)?", text, re.I)
     excludes = [
         w
@@ -45,7 +52,7 @@ def parse_intent(text: str, previous: Criteria | None = None) -> Criteria:
         if re.search(r"(?:不要|排除|不考虑|不接受)[^，。；]{0,8}" + w, text)
     ]
     result = Criteria(
-        city=city[0] if city else "上海",
+        city=normalize_city(city[0]) if city else "上海",
         roles=roles or ["前端工程师"],
         salaryMin=min(low, high),
         salaryMax=max(low, high),

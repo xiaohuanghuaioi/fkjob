@@ -32,6 +32,12 @@ def test_intent_multiple_roles():
     assert c.excludes == ["外包"]
 
 
+def test_intent_preserves_any_known_boss_city_including_hefei():
+    c = parse_intent("帮我找合肥市的测试岗位，8-12K")
+    assert c.city == "合肥"
+    assert c.roles == ["测试工程师"]
+
+
 def test_profile_missing_sources_never_fabricates(tmp_path):
     p = load_profile(tmp_path)
     assert p["facts"] == [] and p["years"] == 0 and p["employment"] == []

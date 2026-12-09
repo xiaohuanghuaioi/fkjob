@@ -18,7 +18,7 @@ from app.core.config import Settings
 from app.core.resources import EXTENSION_DIR
 from app.domain.boss_access import STOP_CODES, can_check, stop_message
 from app.domain.boss_pacing import policy
-from app.domain.connectors import BOSS_CITY_CODES
+from app.domain.connectors import BOSS_CITY_CODES, search_city_error
 from app.domain.schemas import ResultInput
 from app.domain.service import WRITES, JobService
 from app.infra.chrome import ChromeContext, ChromeError, ChromeFrame, ChromePage, launch_chrome
@@ -751,6 +751,7 @@ class BossBrowser:
         started = time.monotonic()
         stage = "prepare"
         page = None
+        city = None
         raw_result = None
 
         async def record(step: str, **data: Any) -> None:
@@ -799,7 +800,7 @@ class BossBrowser:
                     city = CITY_CODES.get(args["city"])
                     if not city:
                         raise PageFailure(
-                            "UNSUPPORTED_CITY", "暂不支持自动搜索这个城市，请手动搜索后导入岗位"
+                            "UNSUPPORTED_CITY", search_city_error("boss", args["city"])
                         )
                     stage = "read_plan"
                     read_plan = await self.jobs.search_plan(command["taskId"], command)
@@ -821,6 +822,14 @@ class BossBrowser:
                     await self._navigate(page, args["url"])
                 stage = "wait_content"
                 await self._wait_content(page, action)
+                if action == "search" and (
+                    not self._boss_url(page.url)
+                    or parse_qs(urlparse(page.url).query).get("city") != [city]
+                ):
+                    raise PageFailure(
+                        "SEARCH_CITY_NOT_APPLIED",
+                        f"BOSS 页面未保留「{args['city']}」筛选，已暂停，未读取其他城市的岗位。",
+                    )
                 await record("browser.content_ready", url=page.url)
                 stage = "collect" if action == "search" else "invoke"
                 raw_result = (

@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 
 from app.domain import library
+from app.domain.connectors import BOSS_CITY_CODES
 from app.domain.diagnostics import export_run, traces
 from app.domain.schemas import (
     BossAccessGuardInput,
@@ -405,7 +406,16 @@ async def boss_permission(body: BrowserPermissionInput, request: Request) -> dic
 
 @router.get("/bridge/next", dependencies=[Depends(bridge_auth)])
 async def next_command(s: Service) -> dict[str, Any]:
-    return {"command": await s.next_command()}
+    command = await s.next_command()
+    if command and command["type"] == "search":
+        command = {
+            **command,
+            "args": {
+                **command["args"],
+                "cityCode": BOSS_CITY_CODES.get(command["args"]["city"]),
+            },
+        }
+    return {"command": command}
 
 
 @router.post("/bridge/commands/{id}/result", dependencies=[Depends(bridge_auth)])

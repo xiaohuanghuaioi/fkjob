@@ -1,18 +1,15 @@
 """Executable search capabilities shared by chat routing and task planning."""
 
+import json
+from pathlib import Path
 from typing import Any
 
-BOSS_CITY_CODES = {
-    "上海": "101020100",
-    "北京": "101010100",
-    "深圳": "101280600",
-    "杭州": "101210100",
-    "广州": "101280100",
-    "成都": "101270100",
-    "南京": "101190100",
-    "苏州": "101190400",
-    "武汉": "101200100",
-}
+# Snapshot of zpData.cityList[*].subLevelModelList from the BOSS city selector:
+# https://www.zhipin.com/wapi/zpCommon/data/city.json (2026-12-09).
+# Keep city entries only; province and district codes are not city filters.
+BOSS_CITY_CODES: dict[str, str] = json.loads(
+    Path(__file__).with_name("boss_cities.json").read_text(encoding="utf-8")
+)
 LIEPIN_CITY_CODES = {
     "上海": ("sh", "020"),
     "北京": ("bj", "010"),
@@ -27,12 +24,32 @@ LIEPIN_CITY_CODES = {
 }
 
 
+def normalize_city(city: str) -> str:
+    city = city.strip()
+    if city in BOSS_CITY_CODES:
+        return city
+    short = city.removesuffix("市")
+    return short if short in BOSS_CITY_CODES else city
+
+
+def search_city_error(connector: str, city: str) -> str:
+    codes = LIEPIN_CITY_CODES if connector == "liepin" else BOSS_CITY_CODES
+    if city in codes:
+        return ""
+    name = "猎聘" if connector == "liepin" else "BOSS 直聘"
+    return f"未能在{name}的城市选项中识别「{city}」，未执行该地区的自动搜索。"
+
+
 def search_capabilities(connector: str) -> dict[str, Any]:
     liepin = connector == "liepin"
     return {
         "connector": connector,
         "name": "猎聘" if liepin else "BOSS直聘",
-        "cities": list(LIEPIN_CITY_CODES if liepin else BOSS_CITY_CODES),
+        **(
+            {"cities": list(LIEPIN_CITY_CODES)}
+            if liepin
+            else {"citySource": "BOSS 城市清单，后端根据用户指定的城市名称解析"}
+        ),
         "filters": ["city", "roles", "salaryMin", "salaryMax", "salaryPolicy", "excludes"]
         + ([] if liepin else ["companySizeMin"]),
         "multipleRoles": True,

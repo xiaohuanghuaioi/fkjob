@@ -30,12 +30,20 @@ jobs:
             runner: windows-2025
             flags: --win --x64
             artifact: fkjob-windows-x64
-            pattern: desktop/dist/*.exe
+            pattern: |
+              desktop/dist/*.exe
+              desktop/dist/latest.yml
+              desktop/dist/*.blockmap
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
+      - name: Check release tag matches desktop version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node desktop/check-release-version.cjs
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -49,6 +57,7 @@ jobs:
       - run: pnpm --dir frontend install --frozen-lockfile
       - run: npm ci --no-audit --no-fund
         working-directory: desktop
+      - run: node --test desktop/updater.test.cjs
       - run: npm run prepare:desktop
         working-directory: desktop
       - run: node desktop/smoke-runtime.cjs
@@ -59,3 +68,20 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.pattern }}
           if-no-files-found: error
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fkjob-*
+          merge-multiple: true
+          path: release-assets
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

@@ -442,6 +442,43 @@ async def test_unhandled_constraints_are_visible_and_do_not_start_search(
     assert await container.jobs.commands() == []
 
 
+async def test_hefei_search_keeps_city_salary_and_exclusions(container, monkeypatch):
+    await model_plan(
+        container,
+        monkeypatch,
+        {
+            "city": "合肥市",
+            "total": 2,
+            "excludes": ["外包", "中科贵专"],
+            "groups": [
+                {
+                    "id": "qa",
+                    "name": "测试工程师",
+                    "roles": ["测试工程师"],
+                    "queries": ["测试工程师"],
+                    "count": 2,
+                    "salaryMin": 8,
+                    "salaryMax": 12,
+                }
+            ],
+        },
+    )
+    jobs = container.jobs
+    task = await jobs.create_task(
+        TaskInput(prompt="帮我找合肥的测试岗位，8-12K，不要外包，也不要中科贵专")
+    )
+    criteria = task["criteria"]
+    assert criteria["city"] == "合肥"
+    assert (criteria["salaryMin"], criteria["salaryMax"]) == (8, 12)
+    assert criteria["excludes"] == ["外包", "中科贵专"]
+    from app.api.router import next_command
+
+    bridge_command = await next_command(jobs)
+    assert bridge_command["command"]["args"]["city"] == "合肥"
+    assert bridge_command["command"]["args"]["query"] == "测试工程师"
+    assert bridge_command["command"]["args"]["cityCode"] == "101220100"
+
+
 @pytest.mark.parametrize("managed_browser", [False, True])
 async def test_history_including_archived_jobs_is_excluded_and_does_not_consume_a_slot(
     container, monkeypatch, managed_browser

@@ -1,7 +1,7 @@
 {
   "name": "fkjob-desktop",
   "productName": "FKJOB",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "FKJOB desktop job search workspace",
   "author": "FKJOB",
@@ -17,22 +17,52 @@
   "build": {
     "appId": "com.fkjob.desktop",
     "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
-    "directories": { "output": "dist" },
-    "files": ["main.cjs"],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.cjs",
+      "updater.cjs"
+    ],
     "extraResources": [
-      { "from": "runtime/fkjob-backend", "to": "backend" },
-      { "from": "../frontend/dist", "to": "web" }
+      {
+        "from": "runtime/fkjob-backend",
+        "to": "backend"
+      },
+      {
+        "from": "../frontend/dist",
+        "to": "web"
+      }
     ],
     "mac": {
       "icon": "assets/icon.icns",
-      "target": ["dmg"],
+      "target": [
+        "dmg"
+      ],
       "category": "public.app-category.productivity",
       "identity": "-"
     },
     "win": {
       "icon": "assets/icon.ico",
-      "target": ["nsis"]
+      "target": [
+        "nsis"
+      ]
     },
-    "nsis": { "deleteAppDataOnUninstall": false }
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "xiaohuanghuaioi",
+        "repo": "fkjob",
+        "releaseType": "release"
+      }
+    ],
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false
+    }
+  },
+  "dependencies": {
+    "electron-updater": "6.6.2"
   }
 }

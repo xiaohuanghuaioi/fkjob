@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.resources import EXTENSION_DIR
-from app.domain.connectors import LIEPIN_CITY_CODES
+from app.domain.connectors import LIEPIN_CITY_CODES, search_city_error
 from app.domain.greetings import model_draft_current
 from app.domain.matching import rank, salary_range, search_filter
 from app.domain.schemas import Criteria, JobInput, SearchPlan
@@ -448,7 +448,7 @@ class LiepinBrowser:
         criteria = query_criteria(task, query)
         city = LIEPIN_CITY_CODES.get(criteria.city)
         if not city:
-            await self.settle(task, problem=f"猎聘暂未接入「{criteria.city}」的城市筛选。")
+            await self.settle(task, problem=search_city_error("liepin", criteria.city))
             return
         slug, city_code = city
         monthly, annual = salary_code(criteria), salary_code(criteria, annual=True)

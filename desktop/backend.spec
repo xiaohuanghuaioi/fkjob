@@ -10,6 +10,7 @@ analysis = Analysis(
     pathex=[str(backend)],
     datas=[
         (str(backend / "app" / "domain" / "demo.json"), "app/domain"),
+        (str(backend / "app" / "domain" / "boss_cities.json"), "app/domain"),
         *(
             (str(root / "extension" / script), "extension")
             for script in ("page.js", "liepin.js", "liepin-greeting.js")

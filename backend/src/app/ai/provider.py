@@ -15,7 +15,7 @@ from app.ai.search_tools import SYSTEM, TOOLS
 from app.ai.streaming import TextSink, read_stream
 from app.ai.tool_responses import ToolResponseError, normalize_decision, response_diagnostic
 from app.domain.chat import ChatDecision
-from app.domain.connectors import search_capabilities
+from app.domain.connectors import normalize_city, search_capabilities, search_city_error
 from app.domain.resume_template import ResumeSelection
 from app.domain.schemas import SearchPlan
 from app.domain.tailoring import POSITIONING_RULES, evidence_strength, job_focus
@@ -430,7 +430,8 @@ class Provider:
             "公司规模的最低人数写入 companySizeMin，例如500人以上写500；仅在用户要求时填写。"
             "keywords为排序偏好。继承用户没有修改的已有计划条件，用户明确的新要求优先。"
             "用户要求改搜某个岗位时，按本轮要求替换方向，只保留仍适用于新方向的未调整条件。"
-            "缺省城市上海、月薪22-30K、方向前端。城市范围以 capabilities.cities 为准。"
+            "城市必须保留用户指定的实际工作地点，由后端解析平台城市选项，不得换成邻近或默认城市。"
+            "本轮没指定城市时才继承已有城市；两者都没有才默认上海。月薪默认22-30K，方向默认前端。"
             "能力以 capabilities.filters 和 description 为准；仅当当前平台支持 companySizeMin 时填写。"
             "用户有这些能力无法表达的硬条件时，"
             "列入 unsupported，不能静默忽略。总数矛盾、超过150或需要澄清时返回"
@@ -465,8 +466,9 @@ class Provider:
                     )
                     continue
                 raise ValueError("当前搜索暂不支持这些条件：" + "；".join(plan.unsupported))
-            if plan.city not in capabilities["cities"]:
-                raise ValueError("当前搜索暂不支持城市：" + plan.city)
+            plan.city = normalize_city(plan.city)
+            if city_error := search_city_error(connector, plan.city):
+                raise ValueError(city_error)
             if plan.companySizeMin is not None and "companySizeMin" not in capabilities["filters"]:
                 raise ValueError("当前平台暂不支持公司规模筛选")
             return plan

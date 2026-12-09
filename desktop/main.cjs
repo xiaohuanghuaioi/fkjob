@@ -95,6 +95,13 @@ async function openWindow() {
   await window.loadURL(origin);
 }
 
+function startUpdater() {
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  const { autoUpdater } = require('electron-updater');
+  const { setupWindowsUpdater } = require('./updater.cjs');
+  setupWindowsUpdater({ app, autoUpdater, dialog, getWindow: () => window });
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -121,7 +128,10 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.whenReady().then(async () => {
     origin = await startBackend();
-    if (!quitting) await openWindow();
+    if (!quitting) {
+      await openWindow();
+      startUpdater();
+    }
   }).catch(error => {
     if (!quitting) {
       dialog.showErrorBox('FKJOB 无法启动', `${error.message}\n日志位于\n${app.getPath('userData')}/workspace/backend.log`);

@@ -167,7 +167,7 @@ it.each([false, true])(
   async needsNavigation => {
     let currentUrl = needsNavigation
       ? 'https://www.zhipin.com/shanghai/'
-      : 'https://www.zhipin.com/web/geek/jobs?query=React&city=101020100';
+      : 'https://www.zhipin.com/web/geek/jobs?query=React&city=101220100';
     const tabs = {
       get: vi.fn(() => Promise.resolve({ url: currentUrl, status: 'complete' })),
       update: vi.fn((_tabId: number, update: { url: string }) => {
@@ -205,7 +205,12 @@ it.each([false, true])(
                   command: {
                     id: 'search-fixture',
                     type: 'search',
-                    args: { query: 'React', city: '上海', maxJobs: 150 },
+                    args: {
+                      query: 'React',
+                      city: '合肥',
+                      cityCode: '101220100',
+                      maxJobs: 150,
+                    },
                   },
                 }
               : { pacing: { waitSeconds: 0, scrollIntervalMs: 5000 } },
@@ -227,6 +232,7 @@ it.each([false, true])(
     await runTick();
     await runTick();
     expect(tabs.update).toHaveBeenCalledTimes(needsNavigation ? 1 : 0);
+    expect(new URL(currentUrl).searchParams.get('city')).toBe('101220100');
     const reads = executeScript.mock.calls.filter(
       ([details]) => details.args?.[0] === 'search',
     );

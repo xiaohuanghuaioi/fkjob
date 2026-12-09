@@ -3,6 +3,7 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -126,9 +127,12 @@ async def test_group_search_tabs_preserve_position_across_rotation_and_detail_re
         await container.db.close()
 
 
-@pytest.mark.parametrize("navigate", [False, True])
-async def test_new_search_navigation_allows_paced_scrolls_in_the_same_read(
-    tmp_path, monkeypatch, navigate
+@pytest.mark.parametrize(
+    "navigate, landing_city",
+    [(False, "101220100"), (True, "101220100"), (True, "101020100")],
+)
+async def test_search_reads_only_when_requested_city_is_applied(
+    tmp_path, monkeypatch, navigate, landing_city
 ):
     container = await build_container(Settings(data_dir=tmp_path))
     browser = container.boss_browser
@@ -137,8 +141,9 @@ async def test_new_search_navigation_allows_paced_scrolls_in_the_same_read(
         "id": "fixture-command",
         "taskId": "fixture-task",
         "type": "search",
-        "args": {"groupId": "frontend", "queryIndex": 0, "query": "前端", "city": "上海"},
+        "args": {"groupId": "qa", "queryIndex": 0, "query": "测试工程师", "city": "合肥"},
     }
+    page.url = browser._search_url(command["args"], landing_city)
     collect = AsyncMock(return_value={"ok": True, "data": [], "meta": {"loadActions": 0}})
     nav = AsyncMock()
     monkeypatch.setattr(browser, "_search_execution_page", AsyncMock(return_value=(page, navigate)))
@@ -150,14 +155,19 @@ async def test_new_search_navigation_allows_paced_scrolls_in_the_same_read(
         "search_plan",
         AsyncMock(return_value={"maxJobs": 30, "bossFilters": {"salary": "406"}}),
     )
-    monkeypatch.setattr(container.jobs, "command_result", AsyncMock(return_value=[]))
+    receipt = AsyncMock(return_value=[])
+    monkeypatch.setattr(container.jobs, "command_result", receipt)
     try:
         await browser._execute(command)
         assert nav.await_count == int(navigate)
         if navigate:
-            assert "salary=406" in nav.await_args.args[1]
-        plan = collect.await_args.args[2]
-        assert plan.get("maxPages") is None
+            params = parse_qs(urlparse(nav.await_args.args[1]).query)
+            assert params["city"] == ["101220100"] and params["salary"] == ["406"]
+        if landing_city == "101220100":
+            assert collect.await_args.args[2].get("maxPages") is None
+        else:
+            collect.assert_not_awaited()
+            assert receipt.await_args.args[1]["code"] == "SEARCH_CITY_NOT_APPLIED"
     finally:
         await container.db.close()
 
