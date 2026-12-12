@@ -264,6 +264,7 @@ async def test_live_liepin_chat_receives_capabilities_and_creates_multirole_sear
     for data in (routing, planning):
         assert data["capabilities"]["connector"] == "liepin"
         assert "上海" in data["capabilities"]["cities"]
+        assert "合肥" in data["capabilities"]["cities"]
         assert "salaryMin" in data["capabilities"]["filters"]
         assert data["capabilities"]["multipleRoles"] is True
     assert routing["context"]["connector"] == planning["connector"] == "liepin"
@@ -343,6 +344,63 @@ async def test_liepin_resumes_legacy_search_with_native_filters_per_group(
     ]
     assert task["status"] == "completed"
     assert not await jobs.commands()
+
+
+async def test_liepin_searches_hefei_with_native_city_and_salary_filters(
+    liepin_container, monkeypatch
+):
+    jobs, browser = liepin_container.jobs, liepin_container.liepin_browser
+    plan = {
+        "city": "合肥",
+        "total": 1,
+        "excludes": ["外包", "中科贵专"],
+        "groups": [
+            {
+                "id": "qa",
+                "name": "测试工程师",
+                "roles": ["测试工程师"],
+                "queries": ["测试工程师"],
+                "count": 1,
+                "salaryMin": 8,
+                "salaryMax": 12,
+            }
+        ],
+    }
+    monkeypatch.setattr(jobs.provider, "call", AsyncMock(return_value=plan))
+    task = await jobs.create_task(
+        TaskInput(
+            prompt="帮我找猎聘合肥的测试岗位，8-12K，不要外包，也不要中科贵专",
+            connector="liepin",
+        )
+    )
+    assert task["criteria"]["city"] == "合肥"
+    assert task["criteria"]["excludes"] == ["外包", "中科贵专"]
+
+    page = SimpleNamespace(url=HOME, is_closed=lambda: False)
+    page.goto = AsyncMock(side_effect=lambda url, **_: setattr(page, "url", url))
+    page.evaluate = AsyncMock(return_value="connected")
+    browser.page = page
+    read = AsyncMock(return_value=[])
+    monkeypatch.setattr(browser, "read_results", read)
+
+    await browser.step(task)
+
+    requested_url = page.goto.await_args.args[0]
+    assert urlparse(requested_url).path == "/city-hf/zhaopin/"
+    assert parse_qs(urlparse(requested_url).query) == {
+        "key": ["测试工程师"],
+        "dq": ["080020"],
+        "salary": ["8$12"],
+        "salaryCode": ["9$15"],
+    }
+    read.assert_awaited_once_with(
+        page,
+        "测试工程师",
+        "/city-hf/zhaopin/",
+        "080020",
+        "8$12",
+        "9$15",
+    )
 
 
 async def test_liepin_applies_salary_for_each_role_and_keeps_plan_for_followups(
